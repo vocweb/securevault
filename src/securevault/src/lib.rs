@@ -1,6 +1,7 @@
 pub mod appearance;
 pub mod commands;
 pub mod editor;
+pub mod local;
 pub mod search;
 
 use gpui_kit::component::RopeExt;
@@ -185,6 +186,7 @@ pub struct SplitEditor {
     slots: Vec<Option<EditorView>>,
     history: Vec<Revision>,
     current: usize,
+    generation: u64,
     saved: Rope,
     match_color: Option<Hsla>,
 }
@@ -209,6 +211,7 @@ impl SplitEditor {
             saved: history[0].text.clone(),
             history,
             current: 0,
+            generation: 0,
             match_color: None,
         }
     }
@@ -348,6 +351,37 @@ impl SplitEditor {
         self.saved = snapshot;
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn reload(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let positions: Vec<_> = self
+            .panes()
+            .into_iter()
+            .map(|pane| {
+                let pos = pane.read(cx).cursor_position();
+                (pane, pos)
+            })
+            .collect();
+        self.replace_ranges(vec![(0..self.snapshot().len(), text)], window, cx);
+        self.saved = self.snapshot();
+        self.history.clear();
+        self.history.push(Revision {
+            text: self.saved.clone(),
+            edits: vec![],
+            selection: None,
+        });
+        self.current = 0;
+        for (pane, pos) in positions {
+            pane.update(cx, |state, cx| {
+                let offset = state.text().position_to_offset(&pos);
+                state.set_selected_range(offset..offset, cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub fn replace_ranges(
         &mut self,
         replacements: Vec<(Range<usize>, impl AsRef<str>)>,
@@ -421,6 +455,7 @@ impl SplitEditor {
             view.search.highlight(&view.pane, self.match_color, cx);
         }
         self.current = next;
+        self.generation += 1;
         cx.notify();
     }
 

@@ -55,8 +55,15 @@ impl FindBar {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let query = cx.new(|cx| TextareaState::new(w, cx).placeholder(tr(cx, "mi_find")));
-        let replacement = cx.new(|cx| TextareaState::new(w, cx).placeholder(tr(cx, "mi_replace")));
+        let mut field = |key| {
+            cx.new(|cx| {
+                TextareaState::new(w, cx)
+                    .soft_wrap(false)
+                    .placeholder(tr(cx, key))
+            })
+        };
+        let query = field("mi_find");
+        let replacement = field("mi_replace");
         cx.subscribe(&query, |s, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) && s.visible {
                 s.undo_document = false;
@@ -371,6 +378,16 @@ impl FindBar {
         self.refresh(false, Some(Direction::Next), cx);
     }
 
+    pub(super) fn last_field(&self, cx: &App) -> Option<FocusHandle> {
+        self.visible.then(|| {
+            if self.replacing {
+                self.replacement.focus_handle(cx)
+            } else {
+                self.query.focus_handle(cx)
+            }
+        })
+    }
+
     fn cycle(&self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let in_query = self.query.focus_handle(cx).is_focused(w);
@@ -380,6 +397,11 @@ impl FindBar {
             } else {
                 self.replacement.focus_handle(cx)
             }
+        } else if !back {
+            // 次のタブ停止位置は、警告がある場合だけその先頭ボタンになる。
+            // Chỉ khi có cảnh báo, điểm Tab kế tiếp mới là nút đầu của cảnh báo.
+            w.focus_next(cx);
+            return;
         } else {
             self.editor.read(cx).pane(self.view).focus_handle(cx)
         };
@@ -434,21 +456,22 @@ impl Render for FindBar {
         let button =
             |key: &'static str, glyph: IconName, cmd: Cmd, toggled: Option<bool>, enabled: bool| {
                 let bytes = FindIcons.load(&glyph.path()).unwrap().unwrap();
+                let small = matches!(
+                    glyph,
+                    IconName::CaseSensitive | IconName::WholeWord | IconName::Regex
+                );
                 Button::new(key)
                     .ghost()
                     .p_0()
-                    .size(px(24.))
+                    .size(px(if small { 20. } else { 24. }))
                     .rounded(px(5.))
                     .tab_stop(false)
                     .accessibility_label(tr(cx, key))
                     .tooltip(tr(cx, key))
                     .disabled(!enabled)
                     .when_some(toggled, |b, selected| {
-                        b.toggled(selected).when(selected, |b| {
-                            b.border_1()
-                                .border_color(p.color("primary"))
-                                .bg(p.color("list_active"))
-                        })
+                        b.toggled(selected)
+                            .when(selected, |b| b.bg(p.color("list_active")))
                     })
                     .child(svg().data(&bytes).size(px(14.)).text_color(p.color(
                         if toggled.is_some() {
@@ -463,8 +486,8 @@ impl Render for FindBar {
             let height = px(16. * state.read(cx).text().lines_len().clamp(1, 4) as f32 + 16.);
             let focused = state.focus_handle(cx).is_focused(w);
             row()
-                .flex_1()
-                .min_w(px(144.))
+                .w(px(264.))
+                .min_w(px(120.))
                 .h(height)
                 .rounded(px(6.))
                 .border_1()
@@ -475,6 +498,11 @@ impl Render for FindBar {
                 } else {
                     "input"
                 }))
+                .when(focused && !invalid, |d| {
+                    d.shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), p.color("ring")).spread_radius(px(3.)),
+                    ])
+                })
                 .bg(p.color("background"))
                 .child(
                     div().min_w_0().flex_1().child(
@@ -489,7 +517,7 @@ impl Render for FindBar {
                 )
         };
         let query = field(&self.query, "mi_find", error.is_some()).child(
-            row().gap(px(2.)).pr(px(4.)).children([
+            row().gap(px(6.)).pr(px(4.)).children([
                 button(
                     "se_case",
                     IconName::CaseSensitive,
@@ -513,13 +541,23 @@ impl Render for FindBar {
                 ),
             ]),
         );
-        let width = self.scroll.bounds().size.width;
-        let narrow = width > px(0.) && width < px(340.);
-        // スクロール領域は直接の子の幅を使うため、操作ボタンも最小幅に含める。
-        // Vùng cuộn đo phần tử con trực tiếp nên chiều rộng tối thiểu phải gồm cả các nút.
-        let controls_width = if narrow { 148. } else { 228. };
-        let line = || row().gap(px(8.)).min_w(px(144. + 8. + controls_width));
-        let actions = || row().gap(px(4.)).flex_shrink_0().w(px(controls_width));
+        // 件数が長い場合も閉じるボタンを隠さず、検索欄だけを縮める。
+        // Chỉ thu ô tìm khi số kết quả dài để không che nút đóng.
+        let count = SharedString::from(count);
+        let run = w.text_style().to_run(count.len());
+        let count_width = w
+            .text_system()
+            .layout_line(count.clone(), px(12.), &[run], None)
+            .width;
+        let controls_width = px(80. + 13. + 50. + 7. + 8. + 24.) + count_width;
+        let line = || row().gap(px(10.)).min_w(px(120. + 10.) + controls_width);
+        let actions = || {
+            row()
+                .gap(px(4.))
+                .flex_grow_1()
+                .flex_shrink_0()
+                .min_w(controls_width)
+        };
         let controls = actions()
             .child(button(
                 "se_toggle_replace",
@@ -544,8 +582,9 @@ impl Render for FindBar {
             ))
             .child(
                 row()
-                    .pl(px(8.))
-                    .ml(px(4.))
+                    .pl(px(6.))
+                    .ml(px(2.))
+                    .gap(px(2.))
                     .border_l_1()
                     .border_color(p.color("border"))
                     .child(button(
@@ -563,9 +602,11 @@ impl Render for FindBar {
                         enabled,
                     )),
             )
-            .when(!narrow, |d| {
+            .map(|d| {
                 d.child(
                     div()
+                        .ml(px(3.))
+                        .mr(px(4.))
                         .flex_1()
                         .truncate()
                         .text_size(px(12.))
@@ -591,7 +632,7 @@ impl Render for FindBar {
             .overflow_x_scroll()
             .p(px(8.))
             .gap(px(8.))
-            .bg(p.color("background"))
+            .bg(p.color("editor_background"))
             .border_b_1()
             .border_color(p.color("border"))
             .child(line().child(query).child(controls))
