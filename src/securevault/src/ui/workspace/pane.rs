@@ -1,11 +1,9 @@
 use super::*;
 use gpui_kit::base::input::{Editor, EditorLineNumberRenderer, EditorState};
 use gpui_kit::component::{
-    RopeExt, Theme, h_resizable,
+    RopeExt, Theme,
     input::GutterStyle,
-    resizable_panel,
     text::{TextViewStyle, markdown},
-    v_resizable,
 };
 mod preview;
 
@@ -69,8 +67,25 @@ fn editor(state: &Entity<EditorState>, zoom: f32, window: &Window, cx: &App) -> 
         px(0.)
     };
     let current = state.clone();
+    let viewport = state.clone();
     let highlight = canvas(
-        |_, _, _| (),
+        move |bounds, _, cx| {
+            // Kit はフォーカス中のビューしか追従しないので、各ペインの縮小前の位置を使う。
+            // Kit chỉ theo con trỏ ở view có focus nên dùng vị trí trước khi từng pane thu nhỏ.
+            let state = viewport.read(cx);
+            if let Some(old) = state.prepaint_caret_geometry() {
+                let height = bounds.size.height - px(8.);
+                let bottom = old.cursor_bounds().bottom() - old.input_bounds().top();
+                if height > old.line_height()
+                    && bottom > height
+                    && bottom <= old.input_bounds().size.height
+                {
+                    let shift = bottom - height + px(8.);
+                    let y = state.scroll_y_f64() - f64::from(f32::from(shift));
+                    viewport.update(cx, |s, cx| s.set_scroll_y_f64(y, cx));
+                }
+            }
+        },
         move |_, _, window, cx| {
             let state = current.read(cx);
             if let Some(mut row) = state.row_bounds(state.cursor_position().line as usize) {
@@ -138,30 +153,50 @@ fn editor(state: &Entity<EditorState>, zoom: f32, window: &Window, cx: &App) -> 
 }
 
 impl Workspace {
-    pub(super) fn render_group(
+    pub(super) fn render_panes(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let (&first, pane) = self.panes.first_key_value().unwrap();
+        let left = self.render_pane(first, pane.tab(), false, window, cx);
+        let down = self.layout == Layout::Down;
+        let right = match self.layout {
+            Layout::Single => return left,
+            Layout::Preview(source) => {
+                let tab = pane
+                    .tabs
+                    .iter()
+                    .find(|t| self.docs[t.doc].editor.entity_id() == source)
+                    .unwrap();
+                self.render_pane(first, tab, true, window, cx)
+            }
+            Layout::Right | Layout::Down => {
+                let (&second, pane) = self.panes.last_key_value().unwrap();
+                self.render_pane(second, pane.tab(), false, window, cx)
+            }
+        };
+        let half = || col().flex_1().min_h_0().min_w_0().overflow_hidden();
+        div()
+            .flex()
+            .size_full()
+            .when(down, |d| d.flex_col())
+            .child(half().child(left))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .bg(palette(cx).color("border"))
+                    .map(|d| if down { d.h(px(1.)) } else { d.w(px(1.)) }),
+            )
+            .child(half().child(right))
+            .into_any_element()
+    }
+
+    fn render_pane(
         &self,
-        group: &Group,
+        id: usize,
+        tab: &groups::Tab,
+        preview: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let id =
-            match group {
-                Group::Branch(direction, key, children) => {
-                    let group = if *direction == Layout::Down {
-                        v_resizable(("rows", *key))
-                    } else {
-                        h_resizable(("columns", *key))
-                    };
-                    return group
-                        .children(children.iter().map(|child| {
-                            resizable_panel().child(self.render_group(child, window, cx))
-                        }))
-                        .into_any_element();
-                }
-                Group::Leaf(id) => *id,
-            };
         let pane = &self.panes[&id];
-        let tab = pane.tab();
         let doc = &self.docs[tab.doc];
         let state = doc.editor.read(cx).pane(tab.view);
         let p = palette(cx);
@@ -186,30 +221,28 @@ impl Workspace {
                 ))
             })
             .child(doc.name(cx));
-        let left = SplitEditor::surface(&doc.editor)
-            .min_h_0()
-            .overflow_hidden()
-            .child(editor(state, self.zoom, window, cx));
-        let root = col()
-            .id(("pane", id))
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .track_focus(&pane.focus)
-            .when(self.save_error.is_none(), |d| {
-                d.on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
-                    s.focused = id;
-                    s.open_paths(paths.paths().to_vec(), false, w, cx);
-                }))
-            })
-            .child(self.tabs(id, window, cx))
-            .child(crumbs)
-            .children(tab.find.clone());
-        if !pane.markdown {
-            return root.child(left.flex_1()).into_any_element();
+        let root = col().size_full().min_w_0().min_h_0().overflow_hidden();
+        if !preview {
+            let left = SplitEditor::surface(&doc.editor)
+                .min_h_0()
+                .overflow_hidden()
+                .child(editor(state, self.zoom, window, cx));
+            return root
+                .id(("pane", id))
+                .track_focus(&pane.focus)
+                .when(self.save_error.is_none(), |d| {
+                    d.on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
+                        s.focused = id;
+                        s.open_paths(paths.paths().to_vec(), false, w, cx);
+                    }))
+                })
+                .child(self.tabs(id, window, cx))
+                .child(crumbs)
+                .children(tab.find.clone())
+                .children(self.file_banner(id, tab.doc, window, cx))
+                .child(left.flex_1())
+                .into_any_element();
         }
-        let surface = div().flex().flex_1().min_h_0().overflow_hidden();
         let muted = p.color("muted_foreground");
         let (glyph, title, body) = {
             let style = TextViewStyle::default()
@@ -241,34 +274,63 @@ impl Workspace {
                 );
             (
                 icon("BookOpen", 13., muted),
-                tr(cx, "preview_of").replace("{file}", &doc.name(cx)),
+                tr(cx, "preview_of").replace("{file}", &self.display_name(tab.doc, cx)),
                 preview.into_any_element(),
             )
         };
+        let hover = p.color("list_hover");
         let header = row()
-            .h(px(29.))
+            .h(px(36.))
             .flex_shrink_0()
-            .px(px(16.))
-            .gap(px(6.))
-            .border_b_1()
-            .border_color(p.color("border"))
-            .text_size(px(12.))
-            .text_color(muted)
-            .child(glyph)
-            .child(div().truncate().child(title));
-        let right = col()
-            .size_full()
-            .pl(px(RULE))
+            .bg(p.color("tab_bar"))
+            .child(
+                row()
+                    .id("preview-tab")
+                    .role(Role::Tab)
+                    .aria_selected(true)
+                    .h_full()
+                    .min_w_0()
+                    .border_r_1()
+                    .border_color(p.color("border"))
+                    .relative()
+                    .bg(p.color("tab_active"))
+                    .text_color(p.color("tab_active_foreground"))
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(p.color("primary")),
+                    )
+                    .child(glyph)
+                    .child(div().truncate().child(title))
+                    .child(
+                        row()
+                            .id("close_preview")
+                            .role(Role::Button)
+                            .aria_label(tr(cx, "close_tab"))
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child(icon("Close", 14., muted))
+                            .on_click(cx.listener(|s, _, w, cx| s.toggle_preview(w, cx))),
+                    ),
+            )
+            .child(self.pane_tools(id, cx));
+        root.id("markdown-pane")
             .child(header)
-            .child(div().flex_1().min_h_0().child(body));
-        let group = h_resizable(("markdown", id));
-        root.child(
-            surface.child(
-                group
-                    .child(resizable_panel().child(left))
-                    .child(resizable_panel().child(right)),
-            ),
-        )
-        .into_any_element()
+            .child(crumbs)
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
     }
 }

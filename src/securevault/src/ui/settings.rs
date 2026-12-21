@@ -126,6 +126,7 @@ fn theme_label(template: &str, values: &[(&str, &str)]) -> String {
 }
 
 struct Settings {
+    files: bool,
     focus: FocusHandle,
     dialog_focus: DialogFocus,
     focus_primary: bool,
@@ -278,6 +279,7 @@ impl Settings {
         let search = cx.new(|cx| InputState::new(w, cx));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         Self {
+            files: false,
             focus,
             dialog_focus: DialogFocus::new(cx),
             focus_primary: false,
@@ -651,6 +653,83 @@ impl Settings {
             })
             .child(group)
     }
+    fn files(&self, cx: &Context<Self>) -> Div {
+        let p = palette(cx);
+        let enabled = prefs(cx).autosave;
+        let toggle = row()
+            .id("autosave")
+            .role(Role::Switch)
+            .aria_label(tr(cx, "o_autosave"))
+            .w(px(32.))
+            .h(px(18.))
+            .flex_shrink_0()
+            .p(px(2.))
+            .rounded(px(9.))
+            .bg(p.color(if enabled { "primary" } else { "switch" }))
+            .when(enabled, |d| d.justify_end())
+            .cursor_pointer()
+            .child(
+                div()
+                    .size(px(14.))
+                    .rounded(px(7.))
+                    .bg(p.color("primary_foreground"))
+                    .shadow_sm(),
+            )
+            .on_click(cx.listener(|s, _, _, cx| {
+                let enabled = !prefs(cx).autosave;
+                let result = config_file().and_then(|f| {
+                    let path = f.with_file_name("autosave.json");
+                    std::fs::create_dir_all(path.parent()?).ok()?;
+                    securevault::local::Workspace::default()
+                        .set_autosave(&path, enabled)
+                        .ok()
+                });
+                if result.is_some() {
+                    cx.global_mut::<Preferences>().autosave = enabled;
+                } else {
+                    s.error = Some((None, SettingsError::Save));
+                }
+                cx.notify();
+            }));
+        col()
+            .p(px(24.))
+            .px(px(32.))
+            .gap(px(16.))
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .line_height(px(23.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr(cx, "set_files")),
+            )
+            .child(
+                row()
+                    .min_h(px(44.))
+                    .py(px(8.))
+                    .px(px(14.))
+                    .gap(px(16.))
+                    .border_1()
+                    .border_color(p.color("border"))
+                    .rounded(px(10.))
+                    .bg(p.color("background"))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(tr(cx, "o_autosave"))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(p.color("muted_foreground"))
+                                    .child(tr(cx, "o_autosave_d")),
+                            ),
+                    )
+                    .child(toggle),
+            )
+    }
+
     fn dialog(&self, window: &Window, cx: &Context<Self>) -> Div {
         let p = palette(cx);
         let muted = p.color("muted_foreground");
@@ -1093,7 +1172,21 @@ impl Render for Settings {
                         .px(px(10.))
                         .gap(px(8.))
                         .rounded(px(6.))
-                        .when(key == "set_general", |d| d.bg(p.color("sidebar_selected")))
+                        .id(key)
+                        .when(
+                            key == if self.files {
+                                "set_files"
+                            } else {
+                                "set_general"
+                            },
+                            |d| d.bg(p.color("sidebar_selected")),
+                        )
+                        .when(matches!(key, "set_files" | "set_general"), |d| {
+                            d.cursor_pointer().on_click(cx.listener(move |s, _, _, cx| {
+                                s.files = key == "set_files";
+                                cx.notify();
+                            }))
+                        })
                         .child(icon(glyph, 15., p.color("muted_foreground")))
                         .child(tr(cx, key))
                 }),
@@ -1137,7 +1230,11 @@ impl Render for Settings {
                             .flex_1()
                             .bg(p.color("muted"))
                             .overflow_y_scroll()
-                            .child(self.general(w, cx)),
+                            .child(if self.files {
+                                self.files(cx)
+                            } else {
+                                self.general(w, cx)
+                            }),
                     ),
             )
             .when(modal, |d| d.child(self.dialog(w, cx)))

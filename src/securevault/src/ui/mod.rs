@@ -8,6 +8,7 @@ use std::{collections::HashMap, path::PathBuf, sync::LazyLock};
 pub use workspace::Workspace;
 
 struct Preferences {
+    autosave: bool,
     appearance: Appearance,
     file: Option<PathBuf>,
     dark: bool,
@@ -68,6 +69,12 @@ pub fn init_preferences(cx: &mut App) {
     let dark = dark(cx.window_appearance());
     appearance.palette(dark).apply(cx);
     cx.set_global(Preferences {
+        autosave: config_file()
+            .and_then(|f| {
+                securevault::local::Workspace::with_preferences(&f.with_file_name("autosave.json"))
+                    .ok()
+            })
+            .is_some_and(|s| s.autosave()),
         file,
         appearance,
         dark,
@@ -89,6 +96,13 @@ fn bind_keys(cx: &mut App) {
     // Chỉ bật phím sửa văn bản bổ sung trong trình soạn thảo để không ảnh hưởng ô nhập ở Cài đặt.
     let editor = Some("Input && mode == editor");
     cx.bind_keys([
+        KeyBinding::new("f6", workspace::FocusBanner, None),
+        KeyBinding::new("cmd-s", workspace::Save, None),
+        KeyBinding::new("cmd-shift-s", workspace::SaveAs, None),
+        KeyBinding::new("alt-cmd-s", workspace::SaveAll, None),
+        KeyBinding::new("cmd-shift-w", workspace::CloseWindow, None),
+        KeyBinding::new("cmd-q", workspace::Quit, None),
+        KeyBinding::new("cmd-k n", workspace::ReopenWithEncoding, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-shift-v", PreviewMarkdown, None),
@@ -97,7 +111,6 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("alt-cmd-right", NextTab, None),
         KeyBinding::new("alt-cmd-left", PreviousTab, None),
-        KeyBinding::new("cmd-\\", SplitRight, None),
         KeyBinding::new("cmd-f", OpenFind, Some("Input")),
         KeyBinding::new("alt-cmd-f", OpenReplace, None),
         KeyBinding::new("alt-cmd-l", OpenFindInSelection, None),
@@ -184,12 +197,21 @@ actions!(
 
 fn menus(cx: &App) {
     cx.set_menus([
-        Menu::new(tr(cx, "app_name"))
-            .items([MenuItem::action(tr(cx, "mi_settings"), OpenSettings)]),
+        Menu::new(tr(cx, "app_name")).items([
+            MenuItem::action(tr(cx, "mi_settings"), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(tr(cx, "mi_quit"), workspace::Quit),
+        ]),
         Menu::new(tr(cx, "m_file")).items([
             MenuItem::action(tr(cx, "mi_newfile"), NewFile),
             MenuItem::action(tr(cx, "mi_open"), OpenPath),
             MenuItem::action(tr(cx, "mi_openfolder"), OpenFolder),
+            MenuItem::separator(),
+            MenuItem::action(tr(cx, "mi_save"), workspace::Save),
+            MenuItem::action(tr(cx, "mi_saveas"), workspace::SaveAs),
+            MenuItem::action(tr(cx, "mi_saveall"), workspace::SaveAll),
+            MenuItem::separator(),
+            MenuItem::action(tr(cx, "mi_reopen_enc"), workspace::ReopenWithEncoding),
             MenuItem::separator(),
             MenuItem::action(tr(cx, "mi_closetab"), CloseTab),
         ]),

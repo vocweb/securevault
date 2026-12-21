@@ -1,7 +1,19 @@
 use super::*;
+mod banner;
+mod save;
+use save::Operation;
+use securevault::local::Disk;
+
+actions!(
+    file_conflict,
+    [ReloadFromDisk, OverwriteOnDisk, Recreate, FocusBanner]
+);
+actions!(workspace, [Save, SaveAs, SaveAll, CloseWindow]);
+actions!(zed, [Quit]);
+actions!(editor, [ReopenWithEncoding]);
 mod find;
 mod groups;
-use groups::{DragTab, Group, Pane};
+use groups::{DragTab, Pane};
 use std::collections::BTreeMap;
 mod help_tip;
 mod open;
@@ -9,7 +21,7 @@ use open::Loaded;
 use securevault::editor::FileId;
 mod pane;
 use gpui_kit::component::{
-    Disableable, Icon, Sizable,
+    Disableable,
     button::{Button, ButtonVariants},
 };
 use securevault::SplitEditor;
@@ -17,12 +29,16 @@ use securevault::commands::Command;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Layout {
+    Single,
     Right,
     Down,
-    Preview,
+    Preview(EntityId),
 }
 
 struct Document {
+    binding: save::Binding,
+    alert: banner::Alert,
+    autosave_failed: bool,
     editor: Entity<SplitEditor>,
     path: Option<PathBuf>,
     id: FileId,
@@ -66,7 +82,10 @@ impl Document {
             .unwrap_or_else(|| tr(cx, "untitled").replace("{number}", &self.number.to_string()))
     }
     fn dirty(&self, cx: &App) -> bool {
-        self.path.is_none() || self.editor.read(cx).dirty()
+        self.path.is_none() || self.needs_save(cx)
+    }
+    fn needs_save(&self, cx: &App) -> bool {
+        self.editor.read(cx).dirty() || self.binding.file.disk() != Disk::Current
     }
 }
 
@@ -77,10 +96,13 @@ struct Entry {
 }
 
 pub struct Workspace {
+    batch: bool,
+    banner_focus: HashMap<usize, Vec<FocusHandle>>,
+    reloaded: Option<(String, std::time::Instant)>,
     entries: Vec<Entry>,
     docs: Vec<Document>,
     panes: BTreeMap<usize, Pane>,
-    group: Group,
+    layout: Layout,
     focused: usize,
     next_pane: usize,
     generation: u64,
@@ -93,6 +115,28 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    fn banner_action(
+        &mut self,
+        pane: usize,
+        index: usize,
+        action: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.panes.get(&pane).is_some_and(|p| p.tab().doc == index) {
+            return;
+        }
+        self.focused = pane;
+        let command: Box<dyn Action> = match action {
+            "reload" => Box::new(ReloadFromDisk),
+            "overwrite" => Box::new(OverwriteOnDisk),
+            "recreate" => Box::new(Recreate),
+            "save_as" => Box::new(SaveAs),
+            _ => return,
+        };
+        w.dispatch_action(command, cx);
+    }
+
     pub fn new(
         path: Option<PathBuf>,
         text: Loaded,
@@ -105,10 +149,13 @@ impl Workspace {
         windows.retain(|(_, weak)| weak.upgrade().is_some());
         windows.push((window.window_handle(), weak));
         let mut this = Self {
+            batch: false,
+            reloaded: None,
+            banner_focus: HashMap::new(),
             entries: Vec::new(),
             docs: Vec::new(),
             panes: BTreeMap::from([(0, Pane::new(0, window, cx))]),
-            group: Group::Leaf(0),
+            layout: Layout::Single,
             focused: 0,
             next_pane: 1,
             tab_width: px(0.),
@@ -138,11 +185,15 @@ impl Workspace {
         }
         this.add(path, text, false, window, cx);
         let workspace = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            workspace
-                .upgrade()
-                .is_none_or(|s| !s.read(cx).docs.iter().any(|d| d.editor.read(cx).dirty()))
+        window.on_window_should_close(cx, move |w, cx| {
+            if let Some(view) = workspace.upgrade() {
+                view.update(cx, |s, cx| s.close_request(save::Closing::Window, w, cx));
+                false
+            } else {
+                true
+            }
         });
+        Self::start_monitor(window, cx);
         #[cfg(debug_assertions)]
         if let Some(file) = std::env::var_os("SECUREVAULT_UI_FIXTURE") {
             if let Some(path) = &mut this.docs[0].path
@@ -192,6 +243,14 @@ impl Workspace {
                 let offset = fixture["cursor"].as_u64().unwrap() as usize;
                 state.set_selected_range(offset..offset, cx);
             });
+            if fixture["split"].as_bool() == Some(true) {
+                this.toggle(Layout::Right, window, cx);
+            }
+            this.docs[0].alert.disk = match fixture["alert"].as_str() {
+                Some("changed") => Some(Disk::Conflict),
+                Some("deleted") => Some(Disk::Deleted),
+                _ => None,
+            };
         }
         cx.observe_window_appearance(window, |_, w, cx| {
             cx.global_mut::<Preferences>().dark = dark(w.appearance());
@@ -230,7 +289,7 @@ impl Workspace {
     fn add(
         &mut self,
         path: Option<PathBuf>,
-        Loaded { text, id }: Loaded,
+        Loaded { text, id, binding }: Loaded,
         preview: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -241,6 +300,7 @@ impl Workspace {
             .unwrap_or(("FilePen", "muted_foreground"));
         let eol = if text.contains("\r\n") { "crlf" } else { "lf" };
         let wrap = matches!(token, "ft_md" | "ft_default" | "muted_foreground");
+        binding.file.set_language(token.to_owned());
         let editor = cx.new(|cx| SplitEditor::single(text, w, cx));
         let appearance = prefs(cx).appearance.clone();
         let palette = appearance.palette(prefs(cx).dark);
@@ -248,6 +308,9 @@ impl Workspace {
             doc.apply_palette(palette, cx);
         });
         cx.observe(&editor, |s, editor, cx| {
+            if let Some(doc) = s.docs.iter_mut().find(|d| d.editor == editor) {
+                doc.edited(cx);
+            }
             // 編集を取り消しても、確定したタブをプレビューに戻さない。
             // Hoàn tác nội dung không đưa tab đã chỉnh sửa về chế độ xem nhanh.
             if editor.read(cx).dirty()
@@ -272,6 +335,9 @@ impl Workspace {
             self.next += 1;
         }
         self.docs.push(Document {
+            binding,
+            alert: banner::Alert::default(),
+            autosave_failed: false,
             editor,
             path,
             id,
@@ -556,7 +622,7 @@ impl Workspace {
             let index = tab.doc;
             let active = i == pane.selected;
             let dirty = doc.dirty(cx);
-            let name = SharedString::from(doc.name(cx));
+            let name = SharedString::from(self.display_name(index, cx));
             let mut run = window.text_style().to_run(name.len());
             if tab.preview {
                 run.font.style = FontStyle::Italic;
@@ -592,7 +658,7 @@ impl Workspace {
                     d.relative().child(
                         div()
                             .absolute()
-                            .bottom_0()
+                            .top_0()
                             .left_0()
                             .right_0()
                             .h(px(2.))
@@ -666,55 +732,57 @@ impl Workspace {
                     .track_scroll(&pane.scroll)
                     .children(tabs),
             )
-            .child(
-                row()
-                    .flex_grow_1()
-                    .flex_shrink_0()
-                    .h_full()
-                    .justify_end()
-                    .border_b_1()
-                    .border_color(border)
-                    .px(px(8.))
-                    .gap(px(2.))
-                    .child(
-                        tool("split_right", "Columns2", 24., false, cx).on_click(cx.listener(
-                            move |s, _, w, cx| {
-                                s.focused = id;
-                                s.toggle(Layout::Right, w, cx)
-                            },
-                        )),
-                    )
-                    .map(|bar| {
-                        if self.docs[pane.tab().doc].token == "ft_md" {
-                            bar.child(
-                                tool("toggle_preview", "BookOpen", 24., pane.markdown, cx)
-                                    .aria_toggled(pane.markdown.into())
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.focused = id;
-                                        s.toggle(Layout::Preview, w, cx)
-                                    })),
-                            )
-                        } else {
-                            bar.child(
-                                Button::new("toggle_preview")
-                                    .ghost()
-                                    .disabled(true)
-                                    .accessibility_label(tr(cx, "toggle_preview"))
-                                    .rounded(px(6.))
-                                    .p_0()
-                                    .size(px(24.))
-                                    .child(
-                                        Icon::empty()
-                                            .data(icons::bytes("BookOpen"))
-                                            .with_size(px(14.)),
-                                    ),
-                            )
-                        }
-                    }),
-            )
+            .child(self.pane_tools(id, cx))
     }
 
-    fn status(&self, cx: &App) -> Div {
+    fn pane_tools(&self, id: usize, cx: &Context<Self>) -> Div {
+        let split = self.layout == Layout::Right;
+        let preview = matches!(self.layout, Layout::Preview(_));
+        let enabled = preview || self.docs[self.panes[&id].tab().doc].token == "ft_md";
+        row()
+            .flex_grow_1()
+            .flex_shrink_0()
+            .h_full()
+            .justify_end()
+            .border_b_1()
+            .border_color(palette(cx).color("border"))
+            .px(px(8.))
+            .gap(px(2.))
+            .child(
+                tool("split_right", "Columns2", 24., split, cx)
+                    .aria_toggled(split.into())
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.focused = id;
+                        s.toggle(Layout::Right, w, cx)
+                    })),
+            )
+            .map(|bar| {
+                if enabled {
+                    bar.child(
+                        tool("toggle_preview", "BookOpen", 24., preview, cx)
+                            .aria_toggled(preview.into())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.focused = id;
+                                s.toggle_preview(w, cx)
+                            })),
+                    )
+                } else {
+                    bar.child(
+                        row()
+                            .id("toggle_preview")
+                            .size(px(24.))
+                            .justify_center()
+                            .role(Role::Button)
+                            .aria_label(tr(cx, "toggle_preview"))
+                            .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                            .opacity(0.4)
+                            .child(icon("BookOpen", 14., palette(cx).color("muted_foreground"))),
+                    )
+                }
+            })
+    }
+
+    fn status(&self, cx: &Context<Self>) -> Div {
         let tab = self.current();
         let doc = &self.docs[tab.doc];
         let p = palette(cx);
@@ -728,6 +796,15 @@ impl Workspace {
             .replace("{line}", &(pos.line + 1).to_string())
             .replace("{column}", &(pos.character + 1).to_string());
         let dirty = doc.dirty(cx);
+        let autosave = if !prefs(cx).autosave {
+            "st_autosave_off"
+        } else if doc.alert.disk.is_some() {
+            "p04_st_autosave_paused"
+        } else if doc.autosave_failed {
+            "p04_st_autosave_failed"
+        } else {
+            "p04_st_autosave_on"
+        };
         let separator = || div().w(px(1.)).h(px(12.)).bg(p.color("border"));
         row()
             .h(px(26.))
@@ -742,16 +819,34 @@ impl Workspace {
             .line_height(px(13.))
             .whitespace_nowrap()
             .text_color(p.color("muted_foreground"))
-            .child(tr(cx, "st_autosave_off"))
+            .child(tr(cx, autosave).replace("{fileName}", &self.display_name(tab.doc, cx)))
+            .when_some(self.reloaded.as_ref(), |d, (file, _)| {
+                d.child(separator())
+                    .child(tr(cx, "p04_st_reloaded").replace("{fileName}", file))
+            })
             .child(spacer())
             .child(location)
             .child(separator())
-            .child(tr(cx, "utf8"))
+            .child(
+                div()
+                    .id("encoding")
+                    .child(doc.binding.encoding_label(cx))
+                    .when(doc.path.is_some(), |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(|s, _, w, cx| s.choose_encoding(w, cx)))
+                    }),
+            )
             .child(separator())
             .child(tr(cx, doc.eol))
-            .when(doc.token == "ft_md", |d| {
-                d.child(separator()).child(tr(cx, "lang_markdown"))
-            })
+            .child(separator())
+            .child(tr(
+                cx,
+                match doc.token {
+                    "ft_md" => "lang_markdown",
+                    "ft_php" => "lang_php",
+                    _ => "lang_plain",
+                },
+            ))
             .child(separator())
             .child(
                 row()
@@ -761,7 +856,16 @@ impl Workspace {
                     } else {
                         "success"
                     })))
-                    .child(tr(cx, if dirty { "st_unsaved" } else { "st_saved" })),
+                    .child(tr(
+                        cx,
+                        if doc.alert.busy.is_some() {
+                            "p04_st_saving"
+                        } else if dirty {
+                            "st_unsaved"
+                        } else {
+                            "st_saved"
+                        },
+                    )),
             )
     }
 }
@@ -776,8 +880,15 @@ impl Render for Workspace {
                 pane.scroll.scroll_to_item(pane.selected);
             }
         }
+        self.banner_focus
+            .retain(|id, _| self.panes.contains_key(id));
+        for id in self.panes.keys() {
+            self.banner_focus
+                .entry(*id)
+                .or_insert_with(|| (0..3).map(|_| cx.focus_handle().tab_stop(true)).collect());
+        }
         let p = palette(cx);
-        let panes = self.render_group(&self.group, w, cx);
+        let panes = self.render_panes(w, cx);
         col()
             .size_full()
             .overflow_hidden()
@@ -785,6 +896,36 @@ impl Render for Workspace {
             .text_color(p.color("foreground"))
             .when(self.save_error.is_none(), |root| {
                 root.when_some(self.current().find.as_ref(), find::FindBar::bind)
+                    .on_action(
+                        cx.listener(|s, _: &FocusBanner, w, cx| s.focus_banner(s.focused, w, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|s, _: &ReopenWithEncoding, w, cx| s.choose_encoding(w, cx)),
+                    )
+                    .on_action(cx.listener(|s, _: &Save, w, cx| s.run_save(Operation::Save, w, cx)))
+                    .on_action(cx.listener(|s, _: &SaveAs, w, cx| s.run_save(Operation::As, w, cx)))
+                    .on_action(cx.listener(|s, _: &ReloadFromDisk, w, cx| {
+                        s.run_save(Operation::Reload, w, cx)
+                    }))
+                    .on_action(cx.listener(|s, _: &OverwriteOnDisk, w, cx| {
+                        s.run_save(Operation::Overwrite, w, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|s, _: &Recreate, w, cx| {
+                            s.run_save(Operation::Recreate, w, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|s, _: &SaveAll, w, cx| {
+                        s.close_request(save::Closing::SaveAll, w, cx)
+                    }))
+                    .on_action(cx.listener(|s, _: &CloseWindow, w, cx| {
+                        s.close_request(save::Closing::Window, w, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|s, _: &Quit, w, cx| {
+                            s.close_request(save::Closing::Quit, w, cx)
+                        }),
+                    )
                     .on_action(cx.listener(|s, _: &OpenFind, w, cx| {
                         s.with_find(w, cx, |b, w, cx| b.show(false, w, cx))
                     }))
@@ -824,11 +965,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(|s, _: &CloseTab, w, cx| {
                         s.close_tab(s.focused, s.panes[&s.focused].selected, w, cx);
                     }))
-                    .on_action(
-                        cx.listener(|s, _: &PreviewMarkdown, w, cx| {
-                            s.toggle(Layout::Preview, w, cx)
-                        }),
-                    )
+                    .on_action(cx.listener(|s, _: &PreviewMarkdown, w, cx| s.toggle_preview(w, cx)))
                     .on_action(cx.listener(|s, _: &NewFile, w, cx| s.new_file(w, cx)))
                     .on_action(
                         cx.listener(|s, _: &SelectLine, w, cx| s.edit(Command::SelectLine, w, cx)),
@@ -889,7 +1026,7 @@ impl Render for Workspace {
                                     cx.notify();
                                 }
                                 ("v", true) if s.docs[s.current().doc].token == "ft_md" => {
-                                    s.toggle(Layout::Preview, w, cx)
+                                    s.toggle_preview(w, cx)
                                 }
                                 _ => return,
                             }

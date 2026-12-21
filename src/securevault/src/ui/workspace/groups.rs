@@ -2,87 +2,32 @@ use super::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{Group, Layout::*};
-    use Group::{Branch, Leaf};
+    use super::Layout::*;
 
     #[test]
-    fn sibling_splits_flatten_but_perpendicular_splits_preserve_neighbors() {
-        let mut root = Leaf(0);
-        assert!(root.split(0, 1, Right));
-        assert!(root.split(0, 2, Right));
-        assert!(root.split(2, 3, Down));
-        assert!(root.split(3, 4, Down));
-        assert_eq!(
-            root,
-            Branch(
-                Right,
-                2,
-                vec![
-                    Leaf(0),
-                    Branch(Down, 4, vec![Leaf(2), Leaf(3), Leaf(4)]),
-                    Leaf(1)
-                ]
-            )
-        );
-        assert_eq!(root.remove(3), Some(4));
-        assert_eq!(root.remove(4), Some(2));
-        assert_eq!(root.remove(2), Some(1));
-        assert_eq!(root.remove(0), Some(1));
-        assert_eq!(root, Leaf(1));
-        assert_eq!(root.remove(1), None);
+    fn switching_axis_rotates_but_repeating_it_merges() {
+        assert_eq!(Single.toggled(Right).toggled(Down), Down);
+        assert_eq!(Down.toggled(Right), Right);
+        assert_eq!(Right.toggled(Right), Single);
+        assert_eq!(Down.toggled(Down), Single);
+        let preview = Preview(1_u64.into());
+        assert_eq!(Right.toggled(preview), preview);
+        assert_eq!(preview.toggled(Right), Right);
+        assert_eq!(preview.toggled(Preview(2_u64.into())), Single);
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) enum Group {
-    Leaf(usize),
-    Branch(Layout, usize, Vec<Group>),
-}
-
-impl Group {
-    pub(super) fn split(&mut self, target: usize, new: usize, direction: Layout) -> bool {
-        match self {
-            Self::Leaf(id) if *id == target => {
-                *self = Self::Branch(direction, new, vec![Self::Leaf(target), Self::Leaf(new)]);
-                true
-            }
-            Self::Leaf(_) => false,
-            Self::Branch(axis, key, children) => {
-                if *axis == direction
-                    && let Some(i) = children.iter().position(|c| *c == Self::Leaf(target))
-                {
-                    children.insert(i + 1, Self::Leaf(new));
-                    // 分割数が変わったら以前の幅を再利用せず均等に戻す。
-                    // Khi số pane thay đổi, chia đều lại thay vì dùng kích thước cũ.
-                    *key = new;
-                    return true;
-                }
-                children.iter_mut().any(|c| c.split(target, new, direction))
-            }
-        }
-    }
-
-    fn first(&self) -> usize {
-        match self {
-            Self::Leaf(id) => *id,
-            Self::Branch(_, _, children) => children[0].first(),
-        }
-    }
-
-    pub(super) fn remove(&mut self, target: usize) -> Option<usize> {
-        let Self::Branch(_, _, children) = self else {
-            return None;
-        };
-        if let Some(i) = children.iter().position(|c| *c == Self::Leaf(target)) {
-            children.remove(i);
-            let next = children[i.min(children.len() - 1)].first();
-            if children.len() == 1 {
-                *self = children.pop().unwrap();
-            }
-            Some(next)
+impl Layout {
+    fn toggled(self, requested: Self) -> Self {
+        if self == requested || matches!((self, requested), (Self::Preview(_), Self::Preview(_))) {
+            Self::Single
         } else {
-            children.iter_mut().find_map(|c| c.remove(target))
+            requested
         }
+    }
+
+    fn split(self) -> bool {
+        matches!(self, Self::Right | Self::Down)
     }
 }
 
@@ -99,7 +44,6 @@ pub(super) struct Pane {
     pub tabs: Vec<Tab>,
     pub selected: usize,
     pub scroll: ScrollHandle,
-    pub markdown: bool,
 }
 
 impl Pane {
@@ -117,7 +61,6 @@ impl Pane {
             tabs: Vec::new(),
             selected: 0,
             scroll: ScrollHandle::new(),
-            markdown: false,
         }
     }
     pub(super) fn tab(&self) -> &Tab {
@@ -127,16 +70,10 @@ impl Pane {
         self.selected = index;
         self.scroll.scroll_to_item(index);
     }
-    fn take(&mut self, index: usize, docs: &[Document]) -> Tab {
+    fn take(&mut self, index: usize) -> Tab {
         let tab = self.tabs.remove(index);
         self.selected = (self.selected - usize::from(index < self.selected))
             .min(self.tabs.len().saturating_sub(1));
-        if self.markdown {
-            self.markdown = self
-                .tabs
-                .get(self.selected)
-                .is_some_and(|t| docs[t.doc].token == "ft_md");
-        }
         tab
     }
 }
@@ -149,12 +86,11 @@ impl Workspace {
         self.panes[&self.focused].tab()
     }
 
-    fn focus_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let tab = self.current();
         let doc = &self.docs[tab.doc];
         let state = doc.editor.read(cx).pane(tab.view).clone();
         let pane = self.panes.get_mut(&self.focused).unwrap();
-        pane.markdown &= doc.token == "ft_md";
         pane.scroll.scroll_to_item(pane.selected);
         state.update(cx, |s, cx| s.focus(w, cx));
         cx.notify();
@@ -238,7 +174,7 @@ impl Workspace {
     }
 
     fn remove_tab(&mut self, target: usize, i: usize, cx: &mut Context<Self>) {
-        let tab = self.panes.get_mut(&target).unwrap().take(i, &self.docs);
+        let tab = self.panes.get_mut(&target).unwrap().take(i);
         if self
             .panes
             .values()
@@ -248,6 +184,9 @@ impl Workspace {
                 .editor
                 .update(cx, |s, cx| s.remove_view(tab.view, cx));
         } else {
+            if self.layout == Layout::Preview(self.docs[tab.doc].editor.entity_id()) {
+                self.layout = Layout::Single;
+            }
             self.docs.remove(tab.doc);
             for t in self.panes.values_mut().flat_map(|p| &mut p.tabs) {
                 t.doc -= usize::from(t.doc > tab.doc);
@@ -256,13 +195,10 @@ impl Workspace {
     }
 
     fn collapse_empty(&mut self, target: usize) {
-        if self.panes[&target].tabs.is_empty()
-            && let Some(next) = self.group.remove(target)
-        {
+        if self.panes.len() == 2 && self.panes[&target].tabs.is_empty() {
             self.panes.remove(&target);
-            if self.focused == target {
-                self.focused = next;
-            }
+            self.focused = *self.panes.first_key_value().unwrap().0;
+            self.layout = Layout::Single;
         }
     }
 
@@ -278,9 +214,27 @@ impl Workspace {
             .panes
             .iter()
             .any(|(&id, p)| id != target && p.tabs.iter().any(|t| t.doc == index));
-        if last && self.docs[index].editor.read(cx).dirty() {
+        if last && self.docs[index].needs_save(cx) {
+            self.close_request(
+                save::Closing::Tab(target, self.docs[index].editor.entity_id()),
+                w,
+                cx,
+            );
             return;
         }
+        if last && self.docs[index].alert.busy.is_some() {
+            return;
+        }
+        self.finish_tab(target, i, w, cx);
+    }
+
+    pub(super) fn finish_tab(
+        &mut self,
+        target: usize,
+        i: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.generation += 1;
         self.remove_tab(target, i, cx);
         self.collapse_empty(target);
@@ -314,7 +268,7 @@ impl Workspace {
             self.activate(index, target, false, w, cx);
             return;
         }
-        let mut tab = self.panes.get_mut(&drag.0).unwrap().take(from, &self.docs);
+        let mut tab = self.panes.get_mut(&drag.0).unwrap().take(from);
         tab.preview = false;
         let pane = self.panes.get_mut(&target).unwrap();
         let i = to.min(pane.tabs.len());
@@ -325,22 +279,47 @@ impl Workspace {
         self.focus_tab(w, cx);
     }
 
-    pub(super) fn toggle(&mut self, direction: Layout, w: &mut Window, cx: &mut Context<Self>) {
-        let doc = self.current().doc;
+    pub(super) fn toggle_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let doc = &self.docs[self.current().doc];
+        if doc.token == "ft_md" || matches!(self.layout, Layout::Preview(_)) {
+            self.toggle(Layout::Preview(doc.editor.entity_id()), w, cx);
+        }
+    }
+
+    pub(super) fn toggle(&mut self, requested: Layout, w: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.layout;
+        self.layout = previous.toggled(requested);
         self.generation += 1;
-        if direction == Layout::Preview {
-            if self.docs[doc].token == "ft_md" {
-                let p = self.panes.get_mut(&self.focused).unwrap();
-                p.markdown = !p.markdown;
-                self.focus_tab(w, cx);
+        if previous.split() && !self.layout.split() {
+            // ペイン ID は単調増加するため、後から作った側だけを取り出す。
+            // ID tăng dần nên chỉ lấy pane được tạo sau để gộp về pane đầu.
+            let (_, second) = self.panes.pop_last().unwrap();
+            let (&first, pane) = self.panes.iter_mut().next().unwrap();
+            self.focused = first;
+            for mut tab in second.tabs {
+                if let Some(existing) = pane.tabs.iter_mut().find(|t| t.doc == tab.doc) {
+                    existing.preview &= tab.preview;
+                    self.docs[tab.doc]
+                        .editor
+                        .update(cx, |s, cx| s.remove_view(tab.view, cx));
+                } else {
+                    tab.preview = false;
+                    pane.tabs.push(tab);
+                }
             }
+        } else if !previous.split() && self.layout.split() {
+            let doc = self.current().doc;
+            let id = self.next_pane;
+            self.next_pane += 1;
+            self.panes.insert(id, Pane::new(id, w, cx));
+            self.activate(doc, id, false, w, cx);
             return;
         }
-        let id = self.next_pane;
-        self.next_pane += 1;
-        self.group.split(self.focused, id, direction);
-        self.panes.insert(id, Pane::new(id, w, cx));
-        self.activate(doc, id, false, w, cx);
+        if self.layout.split() {
+            cx.notify();
+        } else {
+            self.focus_tab(w, cx);
+        }
     }
 
     pub(super) fn cycle_tab(&mut self, delta: isize, w: &mut Window, cx: &mut Context<Self>) {

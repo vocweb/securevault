@@ -5,62 +5,55 @@ use std::{
     path::Path,
 };
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Loaded {
     pub(super) text: String,
     pub(super) id: FileId,
+    pub(super) binding: save::Binding,
 }
 
-fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (a.ctime(), a.ctime_nsec()) != (b.ctime(), b.ctime_nsec()) {
-            return Ok(false);
-        }
+impl std::fmt::Debug for Loaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Loaded")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
-    Ok(FileId::from_metadata(a) == FileId::from_metadata(b)
-        && a.len() == b.len()
-        && a.modified()? == b.modified()?)
 }
 
 fn read_stable(
     path: &Path,
-    mut read: impl FnMut(&mut fs::File, &mut Vec<u8>) -> io::Result<usize>,
+    read: impl FnMut(&mut fs::File, &mut Vec<u8>) -> io::Result<usize>,
 ) -> io::Result<Loaded> {
-    let mut bytes = Vec::new();
-    for _ in 0..2 {
-        if !path.metadata()?.is_file() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut file = fs::File::open(path)?;
-        let before = file.metadata()?;
-        if !before.is_file() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        bytes.clear();
-        bytes
-            .try_reserve(usize::try_from(before.len()).map_err(|_| io::ErrorKind::OutOfMemory)?)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        read(&mut file, &mut bytes)?;
-        // 上書きは開いたファイルで、名前の差し替えはパスで検出する。
-        // Kiểm tra tệp đang mở để phát hiện ghi đè và đường dẫn để phát hiện đổi tệp.
-        if bytes.len() as u64 != before.len()
-            || !same_version(&before, &file.metadata()?)?
-            || !same_version(&before, &path.metadata()?)?
-        {
-            continue;
-        }
-        let text = String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-        if text.contains('\0') {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        return Ok(Loaded {
-            text,
-            id: FileId::from_metadata(&before),
-        });
+    read_with_encoding(path, read, None)
+}
+
+#[derive(Debug)]
+struct NeedsEncoding;
+impl std::fmt::Display for NeedsEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Decode")
     }
-    Err(io::ErrorKind::WouldBlock.into())
+}
+impl std::error::Error for NeedsEncoding {}
+
+fn read_with_encoding(
+    path: &Path,
+    read: impl FnMut(&mut fs::File, &mut Vec<u8>) -> io::Result<usize>,
+    selected: Option<securevault::local::Encoding>,
+) -> io::Result<Loaded> {
+    let (bytes, id) = securevault::local::read_stable(path, read)?;
+    let binding = save::Binding::open(path, bytes, id, selected).map_err(|e| match e {
+        securevault::local::Error::Decode => {
+            io::Error::new(io::ErrorKind::InvalidData, NeedsEncoding)
+        }
+        securevault::local::Error::Io(kind) => io::Error::from(kind),
+        _ => io::ErrorKind::InvalidData.into(),
+    })?;
+    Ok(Loaded {
+        text: binding.file.text().to_string(),
+        id,
+        binding,
+    })
 }
 
 fn children(root: &Path) -> io::Result<Vec<Entry>> {
@@ -155,10 +148,10 @@ impl Workspace {
         ));
     }
 
-    fn document_index(&self, path: &Path, id: FileId) -> Option<usize> {
+    pub(super) fn document_index(&self, path: &Path, id: FileId) -> Option<usize> {
         self.docs
             .iter()
-            .position(|d| d.id.matches(d.path.as_deref(), path, id))
+            .position(|d| d.id.matches(d.path.as_deref(), path, id) || d.binding.reserves(path, id))
     }
 
     pub(crate) fn read_text(path: &Path) -> io::Result<Loaded> {
@@ -185,6 +178,9 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn open_initial(&mut self, path: PathBuf, w: &Window, cx: &mut Context<Self>) {
+        self.open_paths(vec![path], false, w, cx);
+    }
     pub(super) fn open_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -261,11 +257,35 @@ impl Workspace {
                     Ok(Some(false)) => (),
                     _ => return,
                 }
-                let loaded = cx
-                    .background_executor()
-                    .spawn(async move { Self::read_text(&path).map(|text| (path, text)) })
+                let (path, mut loaded) = cx
+                    .background_spawn(async move {
+                        let result = Self::read_text(&path);
+                        (path, result)
+                    })
                     .await;
-                let (path, text) = match loaded {
+                if loaded
+                    .as_ref()
+                    .is_err_and(|e| e.get_ref().is_some_and(|e| e.is::<NeedsEncoding>()))
+                {
+                    if !this
+                        .update(cx, |s, _| s.generation == generation)
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    let Some(enc) =
+                        save::pick_encoding(cx, securevault::local::Encoding::Utf8).await
+                    else {
+                        continue;
+                    };
+                    let source = path.clone();
+                    loaded = cx
+                        .background_spawn(async move {
+                            read_with_encoding(&source, fs::File::read_to_end, Some(enc))
+                        })
+                        .await;
+                }
+                let text = match loaded {
                     Ok(value) => value,
                     Err(error) => {
                         let _ =

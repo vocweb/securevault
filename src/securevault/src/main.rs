@@ -7,9 +7,13 @@ fn main() -> std::io::Result<()> {
         .map(|path| std::fs::canonicalize(std::path::PathBuf::from(path)))
         .transpose()?;
     let folder = path.take_if(|p| p.is_dir());
-    let text = match &path {
-        Some(path) => ui::Workspace::read_text(path)?,
-        _ => Default::default(),
+    let mut deferred = None;
+    let text = match path.as_deref().map(ui::Workspace::read_text).transpose() {
+        Ok(text) => text.unwrap_or_default(),
+        Err(_) => {
+            deferred = path.take();
+            Default::default()
+        }
     };
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
@@ -26,7 +30,13 @@ fn main() -> std::io::Result<()> {
             move |window, cx| {
                 cx.activate(true);
                 window.activate_window();
-                cx.new(|cx| ui::Workspace::new(path, text, folder, window, cx))
+                cx.new(|cx| {
+                    let mut workspace = ui::Workspace::new(path, text, folder, window, cx);
+                    if let Some(path) = deferred {
+                        workspace.open_initial(path, window, cx);
+                    }
+                    workspace
+                })
             },
         );
         cx.spawn(async move |cx| {
