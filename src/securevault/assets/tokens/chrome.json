@@ -1,0 +1,114 @@
+{
+  "window_border": [
+    "rgba(0,0,0,0.18)",
+    "rgba(255,255,255,0.16)"
+  ],
+  "theme_swatch_border": [
+    "rgba(127,127,127,0.3)",
+    "rgba(127,127,127,0.3)"
+  ],
+  "primary_hover": [
+    "#0957B8",
+    "#2E7DEA"
+  ],
+  "primary_foreground": [
+    "#FFFFFF",
+    "#FFFFFF"
+  ],
+  "danger_foreground": [
+    "#FFFFFF",
+    "#FFFFFF"
+  ],
+  "popover_border": [
+    "rgba(0,0,0,0.12)",
+    "rgba(255,255,255,0.12)"
+  ],
+  "overlay": [
+    "rgba(0,0,0,0.22)",
+    "rgba(0,0,0,0.45)"
+  ],
+  "title_bar_border": [
+    "rgba(0,0,0,0.09)",
+    "rgba(255,255,255,0.08)"
+  ],
+  "ft_php": [
+    "#7B5CC9",
+    "#A891F0"
+  ],
+  "ft_rust": [
+    "#B5530F",
+    "#F0915A"
+  ],
+  "ft_sql": [
+    "#0E7C86",
+    "#4FC3CC"
+  ],
+  "ft_md": [
+    "#2F6BD3",
+    "#7EB0F7"
+  ],
+  "ft_code": [
+    "#8A6200",
+    "#E6B84F"
+  ],
+  "ft_web": [
+    "#C2410C",
+    "#FF8A65"
+  ],
+  "ft_word": [
+    "#1D4FA8",
+    "#8FB4F5"
+  ],
+  "ft_excel": [
+    "#1E7F3A",
+    "#5CC97A"
+  ],
+  "ft_ppt": [
+    "#B8361F",
+    "#F2785E"
+  ],
+  "ft_pdf": [
+    "#C4271E",
+    "#FF7A70"
+  ],
+  "ft_archive": [
+    "#8A5A00",
+    "#D9A54A"
+  ],
+  "ft_image": [
+    "#B83280",
+    "#F07AB8"
+  ],
+  "ft_audio": [
+    "#7C3AED",
+    "#B79CFF"
+  ],
+  "ft_video": [
+    "#4F46E5",
+    "#9A96FF"
+  ],
+  "ft_shell": [
+    "#2F7D32",
+    "#7BC67E"
+  ],
+  "ft_key": [
+    "#8A6200",
+    "#E6B84F"
+  ],
+  "ft_config": [
+    "#5D6B78",
+    "#9AA6B2"
+  ],
+  "ft_text": [
+    "#6B6B70",
+    "#A1A1A8"
+  ],
+  "ft_default": [
+    "#6B6B70",
+    "#A1A1A8"
+  ],
+  "popover_shadow": [
+    "0 12px 36px rgba(0,0,0,0.18), 0 1px 3px rgba(0,0,0,0.10)",
+    "0 12px 36px rgba(0,0,0,0.5), 0 1px 3px rgba(0,0,0,0.4)"
+  ]
+}

@@ -1,0 +1,26 @@
+[package]
+name = "securevault"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "securevault"
+path = "src/main.rs"
+
+[dependencies]
+fancy-regex = "=0.21.0"
+gpui-kit = { version = "=1.0.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-html",
+    "tree-sitter-php",
+    "tree-sitter-sql",
+] }
+notify = "=9.0.0"
+serde_json = "=1.0.157"
+tree-sitter-php = "=0.24.2"

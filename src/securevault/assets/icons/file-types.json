@@ -1,0 +1,246 @@
+[
+ {
+  "group": "PHP",
+  "lucide": "file-code",
+  "icon_name": "FileCode",
+  "token": "ft_php",
+  "extensions": [
+   "php",
+   "phtml"
+  ]
+ },
+ {
+  "group": "Rust",
+  "lucide": "file-cog",
+  "icon_name": "FileCog",
+  "token": "ft_rust",
+  "extensions": [
+   "rs"
+  ]
+ },
+ {
+  "group": "SQL",
+  "lucide": "file-database",
+  "icon_name": "FileDatabase",
+  "token": "ft_sql",
+  "extensions": [
+   "sql",
+   "sqlite",
+   "db"
+  ]
+ },
+ {
+  "group": "Markdown",
+  "lucide": "file-type",
+  "icon_name": "FileType",
+  "token": "ft_md",
+  "extensions": [
+   "md",
+   "markdown",
+   "mdx"
+  ]
+ },
+ {
+  "group": "Plain text",
+  "lucide": "file-text",
+  "icon_name": "FileText",
+  "token": "ft_text",
+  "extensions": [
+   "txt",
+   "log",
+   "rtf"
+  ]
+ },
+ {
+  "group": "Script / data",
+  "lucide": "file-braces",
+  "icon_name": "FileBraces",
+  "token": "ft_code",
+  "extensions": [
+   "js",
+   "ts",
+   "jsx",
+   "tsx",
+   "json",
+   "py",
+   "go",
+   "java",
+   "c",
+   "cpp",
+   "h",
+   "swift",
+   "kt"
+  ]
+ },
+ {
+  "group": "Web",
+  "lucide": "file-code-2",
+  "icon_name": "FileCode2",
+  "token": "ft_web",
+  "extensions": [
+   "html",
+   "htm",
+   "css",
+   "scss",
+   "xml",
+   "vue",
+   "svelte"
+  ]
+ },
+ {
+  "group": "Shell",
+  "lucide": "file-terminal",
+  "icon_name": "FileTerminal",
+  "token": "ft_shell",
+  "extensions": [
+   "sh",
+   "zsh",
+   "bash",
+   "ps1",
+   "bat"
+  ]
+ },
+ {
+  "group": "Config",
+  "lucide": "file-sliders",
+  "icon_name": "FileSliders",
+  "token": "ft_config",
+  "extensions": [
+   "toml",
+   "yaml",
+   "yml",
+   "ini",
+   "env",
+   "conf",
+   "editorconfig"
+  ]
+ },
+ {
+  "group": "Word",
+  "lucide": "file-pen-line",
+  "icon_name": "FilePenLine",
+  "token": "ft_word",
+  "extensions": [
+   "doc",
+   "docx",
+   "odt",
+   "pages"
+  ]
+ },
+ {
+  "group": "Excel / CSV",
+  "lucide": "file-spreadsheet",
+  "icon_name": "FileSpreadsheet",
+  "token": "ft_excel",
+  "extensions": [
+   "xls",
+   "xlsx",
+   "csv",
+   "ods",
+   "numbers"
+  ]
+ },
+ {
+  "group": "PowerPoint",
+  "lucide": "file-chart-pie",
+  "icon_name": "FileChartPie",
+  "token": "ft_ppt",
+  "extensions": [
+   "ppt",
+   "pptx",
+   "odp",
+   "key"
+  ]
+ },
+ {
+  "group": "PDF",
+  "lucide": "file-scan",
+  "icon_name": "FileScan",
+  "token": "ft_pdf",
+  "extensions": [
+   "pdf"
+  ]
+ },
+ {
+  "group": "Archive",
+  "lucide": "file-archive",
+  "icon_name": "FileArchive",
+  "token": "ft_archive",
+  "extensions": [
+   "zip",
+   "rar",
+   "gz",
+   "tgz",
+   "7z",
+   "tar",
+   "bz2",
+   "xz"
+  ]
+ },
+ {
+  "group": "Image",
+  "lucide": "file-image",
+  "icon_name": "FileImage",
+  "token": "ft_image",
+  "extensions": [
+   "png",
+   "jpg",
+   "jpeg",
+   "gif",
+   "webp",
+   "svg",
+   "heic",
+   "tiff",
+   "bmp"
+  ]
+ },
+ {
+  "group": "Audio",
+  "lucide": "file-audio",
+  "icon_name": "FileAudio",
+  "token": "ft_audio",
+  "extensions": [
+   "mp3",
+   "m4a",
+   "wav",
+   "flac",
+   "aac",
+   "ogg"
+  ]
+ },
+ {
+  "group": "Video",
+  "lucide": "file-video",
+  "icon_name": "FileVideo",
+  "token": "ft_video",
+  "extensions": [
+   "mp4",
+   "mov",
+   "mkv",
+   "avi",
+   "webm"
+  ]
+ },
+ {
+  "group": "Key / certificate",
+  "lucide": "file-key",
+  "icon_name": "FileKey",
+  "token": "ft_key",
+  "extensions": [
+   "pem",
+   "key",
+   "crt",
+   "p12",
+   "gpg"
+  ]
+ },
+ {
+  "group": "Other (common)",
+  "lucide": "file",
+  "icon_name": "File",
+  "token": "ft_default",
+  "extensions": [
+   "*"
+  ]
+ }
+]
