@@ -1,7 +1,3 @@
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-#[path = "../tests/support/disk.rs"]
-pub mod disk;
-
 use gpui_kit::component::RopeExt;
 use gpui_kit::component::input::{FoldRange, Redo, Undo};
 use gpui_kit::*;
@@ -11,7 +7,7 @@ use std::time::Duration;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn delayed_save(snapshot: &str, edit: impl FnOnce()) {
-    use disk::{Stage, Target};
+    use securevault::local::{Request, Stage, Workspace};
     #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
     use std::{fs, sync::mpsc, thread};
@@ -23,12 +19,14 @@ fn delayed_save(snapshot: &str, edit: impl FnOnce()) {
     fs::create_dir(&dir).unwrap();
     let path = dir.join("sample.txt");
     fs::write(&path, "old").unwrap();
-    let target = Target::read(&path).unwrap();
+    let mut workspace = Workspace::default();
+    let pane = workspace.open(&path).unwrap();
+    pane.edit(snapshot);
     thread::scope(|scope| {
         let (ready, waiting) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
         let worker = scope.spawn(move || {
-            target.publish(snapshot.as_bytes().to_vec(), |stage| {
+            workspace.save_with(&pane, Request::Save, |stage| {
                 if stage == Stage::BeforeReplace {
                     ready.send(()).unwrap();
                     paused.recv_timeout(Duration::from_secs(3)).unwrap();

@@ -1,7 +1,5 @@
 #![cfg(any(target_os = "macos", target_os = "linux", windows))]
 
-mod support;
-
 #[cfg(unix)]
 use std::fs::Permissions;
 use std::fs::{self, DirBuilder};
@@ -15,7 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use notify::{Event, RecursiveMode, Watcher};
-use support::{Check, Disk, Encoding, Error, Request, Stage, Target, Workspace};
+use securevault::local::{
+    Check, Close, Disk, Encoding, Error, Newline, Request, Stage, Target, Workspace, read_stable,
+};
 
 struct Sandbox(PathBuf);
 
@@ -68,9 +68,9 @@ fn observe(path: &Path, action: impl FnOnce()) -> Event {
 fn completing_n_and_replaying_its_watcher_event_keep_n_plus_one_in_both_panes_and_draft() {
     let dir = Sandbox::new();
     let path = dir.file("notes.txt", "base");
-    let draft = dir.0.join("draft");
     let mut ws = Workspace::default();
     let left = ws.open(&path).unwrap();
+    let draft = left.draft_path(&dir.0);
     let right = ws.open(&path).unwrap();
     left.edit("N");
     let event = observe(&path, || {
@@ -91,7 +91,7 @@ fn completing_n_and_replaying_its_watcher_event_keep_n_plus_one_in_both_panes_an
             started.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(fs::read(&path).unwrap(), b"base");
             right.edit("N+1");
-            right.snapshot(&draft).unwrap();
+            right.snapshot(&dir.0).unwrap();
             resume.send(()).unwrap();
             job.join().unwrap().unwrap();
         });
@@ -99,7 +99,7 @@ fn completing_n_and_replaying_its_watcher_event_keep_n_plus_one_in_both_panes_an
     ws.on_event(&left, &event).unwrap();
     ws.on_event(&right, &event).unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"N");
-    assert_eq!(fs::read(&draft).unwrap(), b"N+1");
+    assert_eq!(draft_text(&draft), "N+1");
     for pane in [&left, &right] {
         assert_eq!(&*pane.text(), "N+1");
         assert!(pane.dirty());
@@ -460,7 +460,7 @@ fn unicode_and_legacy_round_trip_preserves_bom_newlines_and_trailing_spaces() {
         let path = dir.file("fixture.bin", bytes);
         let mut ws = Workspace::default();
         let pane = if encoding == Encoding::Latin1 {
-            ws.open_latin1(&path).unwrap()
+            ws.open_with(&path, Some(Encoding::Latin1)).unwrap()
         } else {
             ws.open(&path).unwrap()
         };
@@ -478,7 +478,7 @@ fn unrepresentable_edit_can_be_copied_to_new_utf8_without_reloading_or_overwriti
     let dir = Sandbox::new();
     let path = dir.file("legacy", b"caf\xe9");
     let mut ws = Workspace::default();
-    let original = ws.open_latin1(&path).unwrap();
+    let original = ws.open_with(&path, Some(Encoding::Latin1)).unwrap();
     original.edit("café 日本");
     assert_eq!(ws.save(&original, Request::Save), Err(Error::Encode));
     assert_eq!(ws.reopen(&original, Encoding::Utf8), Err(Error::Dirty));
@@ -580,4 +580,721 @@ fn symlink_retargeted_to_identical_content_before_replace_does_not_redirect_a_sa
     assert_eq!(fs::read(a).unwrap(), b"base");
     assert_eq!(fs::read(b).unwrap(), b"base");
     assert!(pane.dirty());
+}
+
+fn draft_text(path: &Path) -> String {
+    let bytes = fs::read(path).unwrap();
+    let (header, data) = bytes.split_at(bytes.iter().position(|b| *b == b'\n').unwrap());
+    let info: serde_json::Value = serde_json::from_slice(header).unwrap();
+    assert_eq!(info["version"], 1);
+    String::from_utf8(data[1 + info["baseline_len"].as_u64().unwrap() as usize..].to_vec()).unwrap()
+}
+
+#[test]
+fn deadlines_follow_edits_not_focus_and_survive_cancel() {
+    let dir = Sandbox::new();
+    let prefs = dir.0.join("preferences");
+    let mut ws = Workspace::default();
+    let a = ws.open(&dir.file("a", "old")).unwrap();
+    let b = ws.open(&dir.file("b", "old")).unwrap();
+    let c = ws.new_text();
+    for doc in [&a, &b, &c] {
+        doc.edit_at("first", 0);
+    }
+    for second in 1..=10 {
+        c.edit_at(&second.to_string(), second);
+        ws.tick(second, &dir.0).unwrap();
+        if second >= 5 {
+            assert_eq!(
+                draft_text(&c.draft_path(&dir.0)),
+                (second / 5 * 5).to_string()
+            );
+        }
+    }
+    ws.tick(60, &dir.0).unwrap();
+    assert_eq!(fs::read(a.path().unwrap()).unwrap(), b"old");
+    ws.set_autosave(&prefs, true).unwrap();
+    assert!(Workspace::with_preferences(&prefs).unwrap().autosave());
+    a.edit_at("last", 60);
+    b.edit_at("last", 60);
+    a.edit_at("again", 119);
+    assert_eq!(
+        ws.close(&[&a], Close::Cancel, |_| Request::Save),
+        Err(Error::Cancelled)
+    );
+    ws.tick(120, &dir.0).unwrap();
+    assert!(a.dirty() && !b.dirty() && c.dirty());
+    ws.tick(178, &dir.0).unwrap();
+    assert!(a.dirty());
+    ws.tick(179, &dir.0).unwrap();
+    assert_eq!(fs::read(a.path().unwrap()).unwrap(), b"again");
+    assert!(!a.dirty() && c.path().is_none());
+}
+
+#[test]
+fn batch_deduplicates_continues_errors_but_stops_at_cancel() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let a = ws.new_text();
+    let b = ws.new_text();
+    let c = ws.new_text();
+    for doc in [&a, &b, &c] {
+        doc.edit("new");
+    }
+    let out = dir.0.join("first");
+    let missing = dir.0.join("missing/file");
+    let mut calls = 0;
+    let batch = ws.save_all(&[&a, &a, &b, &c], |_| {
+        calls += 1;
+        match calls {
+            1 => Request::As(&missing),
+            2 => Request::As(&out),
+            _ => Request::Cancel,
+        }
+    });
+    assert_eq!(
+        batch,
+        vec![(0, Error::Io(ErrorKind::NotFound)), (3, Error::Cancelled)]
+    );
+    assert!(a.dirty() && !b.dirty() && c.dirty());
+    a.edit("again");
+    assert_eq!(
+        ws.save_all(&[&a, &b, &c], |_| Request::Cancel),
+        vec![(0, Error::Cancelled)]
+    );
+    assert_eq!(fs::read(out).unwrap(), b"new");
+    assert!(
+        ws.close(&[&a, &c], Close::Save, |_| Request::As(&missing))
+            .is_err()
+    );
+    ws.tick(5, &dir.0).unwrap();
+    let draft = c.draft_path(&dir.0);
+    assert!(draft.exists());
+    ws.close(&[&c], Close::Discard, |_| unreachable!()).unwrap();
+    assert_eq!(c.snapshot(&draft), Err(Error::Cancelled));
+    assert!(!draft.exists());
+}
+
+#[test]
+fn failed_discard_all_keeps_every_store_writable_and_rearms_removed_drafts() {
+    let dir = Sandbox::new();
+    let mut first = Workspace::default();
+    let mut second = Workspace::default();
+    let source = dir.file("A.txt", "saved");
+    let a = first.open(&source).unwrap();
+    let b = second.new_text();
+    a.edit_at("A", 0);
+    b.edit_at("B", 0);
+    first.tick(5, &dir.0).unwrap();
+    second.tick(5, &dir.0).unwrap();
+    let draft_a = a.draft_path(&dir.0);
+    let draft_b = b.draft_path(&dir.0);
+    let backup = dir.0.join("B.previous");
+    fs::rename(&draft_b, &backup).unwrap();
+    fs::create_dir(&draft_b).unwrap();
+
+    let mut batch = [(first, a.clone()), (second, b.clone())];
+    assert_eq!(
+        Workspace::discard_all(&mut batch),
+        Err((1, Error::Io(ErrorKind::InvalidInput)))
+    );
+    let [(mut first, _), (mut second, _)] = batch;
+    assert!(a.dirty() && b.dirty());
+    assert_eq!(fs::read(&source).unwrap(), b"saved");
+    assert_eq!(draft_text(&backup), "B");
+    fs::remove_dir(&draft_b).unwrap();
+    fs::rename(&backup, &draft_b).unwrap();
+    first.tick(6, &dir.0).unwrap();
+    second.tick(6, &dir.0).unwrap();
+    assert_eq!(draft_text(&draft_a), "A");
+    assert_eq!(draft_text(&draft_b), "B");
+
+    a.edit("A+");
+    b.edit("B+");
+    first.save(&a, Request::Save).unwrap();
+    let output = dir.0.join("B.txt");
+    second.save(&b, Request::As(&output)).unwrap();
+    assert_eq!(fs::read(source).unwrap(), b"A+");
+    assert_eq!(fs::read(output).unwrap(), b"B+");
+    assert!(!draft_a.exists() && !draft_b.exists());
+}
+
+#[test]
+fn discard_all_drains_a_snapshot_in_flight_and_rejects_late_writers() {
+    let dir = Sandbox::new();
+    let mut first = Workspace::default();
+    let mut second = Workspace::default();
+    let source = dir.file("A.txt", "saved");
+    let a = first.open(&source).unwrap();
+    let b = second.new_text();
+    a.edit_at("discard A", 0);
+    b.edit_at("discard B", 0);
+    first.tick(5, &dir.0).unwrap();
+    let mut batch = [(first, a.clone()), (second, b.clone())];
+    thread::scope(|scope| {
+        let (ready, started) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let pane = &b;
+        let root = &dir.0;
+        let writer = scope.spawn(move || {
+            pane.snapshot_with(root, |stage| {
+                if stage == Stage::BeforeReplace {
+                    ready.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(())
+            })
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let close = scope.spawn(|| Workspace::discard_all(&mut batch));
+        resume.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        close.join().unwrap().unwrap();
+    });
+    for (store, pane) in &mut batch {
+        assert_eq!(store.save(pane, Request::Save), Err(Error::Cancelled));
+        assert_eq!(pane.snapshot(&dir.0), Err(Error::Cancelled));
+        pane.tick_draft(60, &dir.0).unwrap();
+        assert!(!pane.draft_path(&dir.0).exists());
+    }
+    assert_eq!(fs::read(source).unwrap(), b"saved");
+}
+
+#[test]
+fn copied_folder_reopens_after_close_without_the_session_or_original_files() {
+    let copy = Sandbox::new();
+    {
+        let original = Sandbox::new();
+        let drafts = Sandbox::new();
+        let mut ws = Workspace::default();
+        let a = ws.open(&original.file("日本語.txt", "old\r\n")).unwrap();
+        let b = ws.new_text();
+        a.edit_at("mới\r\n", 0);
+        b.edit_at("日本語", 0);
+        ws.tick(5, &drafts.0).unwrap();
+        let destination = original.0.join("B.txt");
+        ws.close(&[&a, &b], Close::Save, |_| Request::As(&destination))
+            .unwrap();
+        assert!(fs::read_dir(&drafts.0).unwrap().next().is_none());
+        for entry in fs::read_dir(&original.0).unwrap() {
+            let file = entry.unwrap();
+            fs::copy(file.path(), copy.0.join(file.file_name())).unwrap();
+        }
+    }
+    let mut reopened = Workspace::default();
+    let a = reopened.open(&copy.0.join("日本語.txt")).unwrap();
+    let b = reopened.open(&copy.0.join("B.txt")).unwrap();
+    assert_eq!(&*a.text(), "mới\r\n");
+    assert_eq!(&*b.text(), "日本語");
+    assert!(!a.dirty() && !b.dirty());
+}
+
+#[test]
+fn newline_encoding_and_undo_follow_last_commit() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let path = dir.file("n", b"A\0B\0C\0\n\0");
+    let doc = ws.open(&path).unwrap();
+    doc.edit("new");
+    doc.edit("ABC\n");
+    assert!(!doc.dirty());
+    doc.set_newline(Newline::CrLf, 0);
+    assert!(doc.dirty());
+    ws.save(&doc, Request::Save).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"A\0B\0C\0\r\0\n\0");
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_separates_old_hard_link_from_new_disk_identity() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let path = dir.file("original", "before");
+    let alias = dir.0.join("alias");
+    fs::hard_link(&path, &alias).unwrap();
+    let doc = ws.open(&path).unwrap();
+    doc.edit("after");
+    assert_eq!(&*ws.open(&alias).unwrap().text(), "after");
+    ws.save(&doc, Request::Save).unwrap();
+    assert_eq!(&*ws.open(&alias).unwrap().text(), "before");
+    assert_eq!(&*doc.text(), "after");
+}
+
+#[test]
+fn manual_save_wins_due_timer_and_keeps_later_edit_after_replace() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    ws.set_autosave(&dir.0.join("pref"), true).unwrap();
+    let path = dir.file("named", "base");
+    let doc = ws.open(&path).unwrap();
+    doc.edit_at("N", 0);
+    ws.save_with(&doc, Request::Save, |stage| {
+        if stage == Stage::AfterReplace {
+            assert!(doc.saving());
+            assert_eq!(fs::read(&path)?, b"N");
+            doc.edit_at("N+1", 60);
+        }
+        Ok(())
+    })
+    .unwrap();
+    ws.tick(60, &dir.0).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"N");
+    assert_eq!(draft_text(&doc.draft_path(&dir.0)), "N+1");
+    ws.tick(120, &dir.0).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"N+1");
+    assert!(!doc.dirty());
+    assert!(!doc.draft_path(&dir.0).exists());
+    ws.close(&[&doc], Close::Save, |_| unreachable!()).unwrap();
+    assert_eq!(&*ws.open(&path).unwrap().text(), "N+1");
+}
+
+#[test]
+fn independent_autosaves_and_failed_write_wait_for_new_edit() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let prefs = dir.0.join("pref");
+    ws.set_autosave(&prefs, true).unwrap();
+    let a = ws.open(&dir.file("a", "old")).unwrap();
+    let b = ws.open(&dir.file("b", "old")).unwrap();
+    let legacy = ws
+        .open_with(&dir.file("c", "old"), Some(Encoding::Latin1))
+        .unwrap();
+    a.edit_at("first", 0);
+    b.edit_at("second", 0);
+    legacy.edit_at("日本", 0);
+    a.edit_at("third", 59);
+    let errors = ws.tick(60, &dir.0).unwrap_err();
+    assert_eq!(
+        errors.into_iter().map(|(_, e)| e).collect::<Vec<_>>(),
+        [Error::Encode]
+    );
+    assert_eq!(fs::read(a.path().unwrap()).unwrap(), b"old");
+    assert_eq!(fs::read(b.path().unwrap()).unwrap(), b"second");
+    ws.tick(118, &dir.0).unwrap();
+    assert!(a.dirty());
+    ws.tick(119, &dir.0).unwrap();
+    assert_eq!(fs::read(a.path().unwrap()).unwrap(), b"third");
+    assert!(legacy.dirty());
+    assert_eq!(draft_text(&legacy.draft_path(&dir.0)), "日本");
+    ws.set_autosave(&prefs, false).unwrap();
+    assert!(!Workspace::with_preferences(&prefs).unwrap().autosave());
+}
+
+#[test]
+fn save_as_never_publishes_over_a_managed_snapshot() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let doc = ws.new_text();
+    doc.edit("draft text");
+    doc.snapshot(&dir.0).unwrap();
+    let path = doc.draft_path(&dir.0);
+    let other = ws.new_text();
+    other.edit("other");
+    for pane in [&doc, &other] {
+        let request = Request::Confirmed(Target::read(&path).unwrap());
+        assert_eq!(ws.save(pane, request), Err(Error::Occupied));
+        assert!(pane.dirty() && pane.path().is_none());
+        assert_eq!(draft_text(&path), "draft text");
+    }
+}
+
+#[test]
+fn replaced_draft_is_neither_overwritten_nor_deleted() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let doc = ws.new_text();
+    doc.edit("draft text");
+    doc.snapshot(&dir.0).unwrap();
+    let path = doc.draft_path(&dir.0);
+    fs::rename(&path, dir.0.join("moved")).unwrap();
+    fs::write(&path, "unrelated").unwrap();
+    doc.edit("new text");
+    assert_eq!(doc.snapshot(&dir.0), Err(Error::Occupied));
+    ws.close(&[&doc], Close::Discard, |_| unreachable!())
+        .unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"unrelated");
+}
+
+#[test]
+fn background_open_preserves_identity_and_detach_refuses_unsaved_changes() {
+    let dir = Sandbox::new();
+    let path = dir.file("source", b"caf\xe9");
+    let (bytes, id) = read_stable(&path, io::Read::read_to_end).unwrap();
+    let target = Target::from_read(&path, bytes, id).unwrap();
+    assert_eq!(target.id(), id);
+    assert_eq!(target.path(), path);
+    let mut ws = Workspace::default();
+    let pane = ws.attach_target(target, Some(Encoding::Latin1)).unwrap();
+    let other = ws.open(&path).unwrap();
+    assert_eq!(pane.id(), id);
+    let before = pane.revision();
+    pane.edit("mine");
+    assert!(other.revision() > before);
+    assert_eq!(ws.detach(&pane), Err(Error::Dirty));
+    assert_eq!(&*ws.open(&path).unwrap().text(), "mine");
+    other.edit("café");
+    ws.detach(&pane).unwrap();
+    fs::write(&path, "different").unwrap();
+    let fresh = ws.open(&path).unwrap();
+    assert_eq!(&*fresh.text(), "different");
+    assert_eq!(ws.save(&other, Request::Save), Err(Error::Cancelled));
+    assert_eq!(other.snapshot(&dir.0), Err(Error::Cancelled));
+}
+
+#[cfg(unix)]
+#[test]
+fn background_open_rejects_replaced_identity_even_at_same_length() {
+    let dir = Sandbox::new();
+    let path = dir.file("source", "abc");
+    let (bytes, id) = read_stable(&path, io::Read::read_to_end).unwrap();
+    fs::rename(dir.file("other", "xyz"), &path).unwrap();
+    assert_eq!(
+        Target::from_read(&path, bytes, id).err(),
+        Some(Error::Io(ErrorKind::WouldBlock))
+    );
+}
+
+#[test]
+fn retry_verifies_the_saved_revision_without_replacing_or_losing_newer_text() {
+    let dir = Sandbox::new();
+    let path = dir.file("source", b"\xff\xfeA\0\r\0\n\0");
+    let mut ws = Workspace::default();
+    let pane = ws.open(&path).unwrap();
+    pane.edit("N\n");
+    let result = ws.save_with(&pane, Request::Save, |stage| {
+        if stage == Stage::AfterReplace {
+            pane.edit("N+1\n");
+            return Err(io::Error::other("sync"));
+        }
+        Ok(())
+    });
+    assert_eq!(
+        result,
+        Err(Error::AfterReplace(ErrorKind::Other, Check::Matches))
+    );
+    assert_eq!(pane.uncertain_path(), Some(path.clone()));
+    let event = Event::new(notify::EventKind::Any).add_path(path.clone());
+    ws.on_event(&pane, &event).unwrap();
+    assert_eq!(pane.disk(), Disk::Uncertain);
+    assert_eq!(
+        ws.save(&pane, Request::Save),
+        Err(Error::Blocked(Disk::Uncertain))
+    );
+    let original = fs::File::open(&path).unwrap();
+    ws.retry(&pane).unwrap();
+    assert_eq!(pane.uncertain_path(), None);
+    assert_eq!(&*pane.saved_text(), "N\n");
+    assert_eq!(&*pane.text(), "N+1\n");
+    assert!(pane.dirty());
+    assert_eq!(fs::read(&path).unwrap(), b"\xff\xfeN\0\r\0\n\0");
+    #[cfg(unix)]
+    assert_eq!(
+        pane.id(),
+        securevault::editor::FileId::from_metadata(&original.metadata().unwrap())
+    );
+    drop(original);
+    ws.tick(5, &dir.0).unwrap();
+    assert_eq!(draft_text(&pane.draft_path(&dir.0)), "N+1\n");
+    pane.edit("N\n");
+    assert!(!pane.dirty());
+}
+
+#[test]
+fn retry_replays_only_n_if_old_bytes_remain_and_rebinds_save_as_only_on_success() {
+    let dir = Sandbox::new();
+    let source = dir.file("source", "original");
+    let dest = dir.file("dest", "before");
+    let mut ws = Workspace::default();
+    let pane = ws.open(&source).unwrap();
+    pane.edit("N");
+    let request = Request::Confirmed(Target::read(&dest).unwrap());
+    let error = ws.save_with(&pane, request, |stage| {
+        if stage == Stage::AfterReplace {
+            fs::write(&dest, "before")?;
+            pane.edit("N+1");
+        }
+        Ok(())
+    });
+    assert!(matches!(
+        error,
+        Err(Error::AfterReplace(_, Check::Different))
+    ));
+    assert_eq!(pane.path(), Some(source.clone()));
+    assert_eq!(pane.uncertain_path(), Some(dest.clone()));
+    ws.retry(&pane).unwrap();
+    assert_eq!(pane.path(), Some(dest.clone()));
+    assert_eq!(fs::read(source).unwrap(), b"original");
+    assert_eq!(fs::read(dest).unwrap(), b"N");
+    assert_eq!(&*pane.text(), "N+1");
+    assert!(pane.dirty());
+}
+
+#[test]
+fn retry_does_not_accept_same_length_external_bytes_or_recreate_deleted_sources() {
+    for disk in [Disk::Conflict, Disk::Deleted] {
+        let dir = Sandbox::new();
+        let path = dir.file("source", "old");
+        let mut ws = Workspace::default();
+        let pane = ws.open(&path).unwrap();
+        pane.edit("new");
+        let result = ws.save_with(&pane, Request::Save, |stage| {
+            if stage == Stage::AfterReplace {
+                return Err(io::Error::other("sync"));
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(Error::AfterReplace(_, Check::Matches))
+        ));
+        if disk == Disk::Deleted {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, "ext").unwrap();
+        }
+        assert_eq!(ws.retry(&pane), Err(Error::Blocked(disk)));
+        assert_eq!(pane.disk(), disk);
+        assert_eq!(&*pane.text(), "new");
+        assert!(pane.dirty());
+        if disk == Disk::Deleted {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(fs::read(path).unwrap(), b"ext");
+        }
+    }
+}
+
+#[test]
+fn deleted_clean_buffer_is_preserved_even_when_the_same_file_reappears() {
+    let dir = Sandbox::new();
+    let path = dir.file("source", "base");
+    let moved = dir.0.join("away");
+    let mut ws = Workspace::default();
+    let pane = ws.open(&path).unwrap();
+    let event = Event::new(notify::EventKind::Any).add_path(path.clone());
+    fs::rename(&path, &moved).unwrap();
+    ws.on_event(&pane, &event).unwrap();
+    assert_eq!(ws.detach(&pane), Err(Error::Dirty));
+    ws.tick(ws.elapsed() + 5, &dir.0).unwrap();
+    assert_eq!(draft_text(&pane.draft_path(&dir.0)), "base");
+    fs::rename(&moved, &path).unwrap();
+    ws.on_event(&pane, &event).unwrap();
+    assert_eq!(pane.disk(), Disk::Conflict);
+    pane.edit("mine");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(ws.reload(&pane, true), Err(Error::Blocked(Disk::Deleted)));
+    assert_eq!(pane.disk(), Disk::Deleted);
+    fs::write(&path, "another").unwrap();
+    assert_eq!(
+        ws.save(&pane, Request::Recreate),
+        Err(Error::Blocked(Disk::Conflict))
+    );
+    assert_eq!(pane.disk(), Disk::Conflict);
+    assert_eq!(fs::read(&path).unwrap(), b"another");
+    assert_eq!(&*pane.text(), "mine");
+}
+
+#[test]
+fn recreate_rechecks_the_path_immediately_before_publishing() {
+    let dir = Sandbox::new();
+    let path = dir.file("source", "old");
+    let mut ws = Workspace::default();
+    let pane = ws.open(&path).unwrap();
+    let event = Event::new(notify::EventKind::Any).add_path(path.clone());
+    fs::remove_file(&path).unwrap();
+    ws.on_event(&pane, &event).unwrap();
+    let result = ws.save_with(&pane, Request::Recreate, |stage| {
+        if stage == Stage::BeforeReplace {
+            fs::write(&path, "external")?;
+        }
+        Ok(())
+    });
+    assert_eq!(result, Err(Error::Blocked(Disk::Conflict)));
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+    fs::remove_file(&path).unwrap();
+    ws.on_event(&pane, &event).unwrap();
+    ws.save(&pane, Request::Recreate).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"old");
+    assert!(!pane.dirty());
+}
+
+#[test]
+fn late_snapshot_cannot_resurrect_a_saved_draft() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let pane = ws.new_text();
+    pane.edit("saved");
+    pane.snapshot(&dir.0).unwrap();
+    let path = dir.0.join("saved");
+    ws.save(&pane, Request::As(&path)).unwrap();
+    pane.snapshot(&dir.0).unwrap();
+    assert!(!pane.draft_path(&dir.0).exists());
+    assert_eq!(fs::read(path).unwrap(), b"saved");
+}
+
+#[test]
+fn explicit_unicode_reopen_keeps_bom_out_of_text_and_preserves_newlines() {
+    let dir = Sandbox::new();
+    for (bytes, selection, detected) in [
+        (&b"\xef\xbb\xbfA\r\n"[..], Encoding::Utf8, Encoding::Utf8Bom),
+        (
+            &b"A\0\r\0\n\0"[..],
+            Encoding::Utf16Le,
+            Encoding::Utf16LeBare,
+        ),
+        (
+            &b"\xfe\xff\0A\0\r\0\n"[..],
+            Encoding::Utf16BeBare,
+            Encoding::Utf16Be,
+        ),
+    ] {
+        let mut ws = Workspace::default();
+        let path = dir.file("source", bytes);
+        let pane = ws.open(&path).unwrap();
+        ws.reopen(&pane, selection).unwrap();
+        assert_eq!(&*pane.text(), "A\r\n");
+        assert_eq!(pane.encoding(), detected);
+        assert_eq!(pane.newline(), Newline::CrLf);
+        ws.save(&pane, Request::Save).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn a_failed_draft_refresh_retries_the_new_baseline_without_waiting_for_an_edit() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let path = dir.file("source", "before");
+    let pane = ws.open(&path).unwrap();
+    pane.edit_at("N", 0);
+    ws.save_with(&pane, Request::Save, |stage| {
+        if stage == Stage::AfterReplace {
+            pane.edit_at("N+1", 1);
+            pane.snapshot(&dir.0).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let draft = pane.draft_path(&dir.0);
+    let moved = dir.0.join("saved-draft");
+    fs::rename(&draft, &moved).unwrap();
+    fs::write(&draft, "unrelated").unwrap();
+    assert_eq!(ws.tick(1, &dir.0).unwrap_err()[0].1, Error::Occupied);
+    assert_eq!(fs::read(&draft).unwrap(), b"unrelated");
+    fs::remove_file(&draft).unwrap();
+    fs::rename(&moved, &draft).unwrap();
+    ws.tick(6, &dir.0).unwrap();
+    let bytes = fs::read(&draft).unwrap();
+    let header_end = bytes.iter().position(|b| *b == b'\n').unwrap();
+    assert_eq!(&bytes[header_end + 1..], b"NN+1");
+    assert_eq!(draft_text(&draft), "N+1");
+}
+
+#[test]
+fn closing_one_deleted_document_uses_save_as_but_batch_save_stays_blocked() {
+    let dir = Sandbox::new();
+    let mut ws = Workspace::default();
+    let path = dir.file("source", "only copy");
+    let pane = ws.open(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let event = Event::new(notify::EventKind::Any).add_path(path.clone());
+    ws.on_event(&pane, &event).unwrap();
+    let new_path = dir.0.join("copy");
+    assert_eq!(
+        ws.save_all(&[&pane], |_| Request::As(&new_path)),
+        vec![(0, Error::Blocked(Disk::Deleted))]
+    );
+    assert!(!new_path.exists());
+    ws.close(&[&pane], Close::Save, |_| Request::As(&new_path))
+        .unwrap();
+    assert_eq!(fs::read(new_path).unwrap(), b"only copy");
+    assert!(!path.exists());
+}
+
+#[test]
+fn retry_of_a_changed_save_as_destination_does_not_rebind_or_overwrite_the_source() {
+    let dir = Sandbox::new();
+    let path = dir.file("source", "old");
+    let dest = dir.0.join("copy");
+    let mut ws = Workspace::default();
+    let pane = ws.open(&path).unwrap();
+    pane.edit("new");
+    let result = ws.save_with(&pane, Request::As(&dest), |stage| {
+        if stage == Stage::AfterReplace {
+            fs::write(&dest, "ext")?;
+        }
+        Ok(())
+    });
+    assert!(matches!(
+        result,
+        Err(Error::AfterReplace(_, Check::Different))
+    ));
+    assert_eq!(ws.retry(&pane), Err(Error::Blocked(Disk::Conflict)));
+    assert_eq!(pane.disk(), Disk::Current);
+    assert_eq!(pane.path(), Some(path.clone()));
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert_eq!(fs::read(&dest).unwrap(), b"ext");
+    assert_eq!(&*pane.text(), "new");
+    assert!(pane.dirty());
+}
+
+#[test]
+fn overwrite_does_not_turn_into_recreate_when_the_file_disappears() {
+    let dir = Sandbox::new();
+    let path = dir.file("source", "base");
+    let mut ws = Workspace::default();
+    let pane = ws.open(&path).unwrap();
+    pane.edit("mine");
+    let event = Event::new(notify::EventKind::Any).add_path(path.clone());
+    fs::write(&path, "external").unwrap();
+    ws.on_event(&pane, &event).unwrap();
+    assert_eq!(pane.disk(), Disk::Conflict);
+    fs::remove_file(&path).unwrap();
+    let missing = Target::read(&path).unwrap();
+    assert_eq!(
+        ws.save(&pane, Request::Confirmed(missing)),
+        Err(Error::Blocked(Disk::Deleted))
+    );
+    assert!(!path.exists());
+    assert_eq!(pane.disk(), Disk::Deleted);
+    assert_eq!(&*pane.text(), "mine");
+}
+
+#[test]
+fn queued_save_freezes_text_before_background_execution() {
+    let dir = Sandbox::new();
+    let path = dir.file("queued", "base");
+    let mut ws = Workspace::default();
+    let pane = ws.open(&path).unwrap();
+    pane.edit("N");
+    let job = ws.prepare_save(&pane, Request::Save).unwrap();
+    pane.edit("N+1");
+    pane.snapshot(&dir.0).unwrap();
+    assert_eq!(ws.save(&pane, Request::Auto), Err(Error::Dirty));
+    job.run(|_| Ok(())).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"N");
+    assert_eq!(&*pane.saved_text(), "N");
+    assert_eq!(draft_text(&pane.draft_path(&dir.0)), "N+1");
+    assert!(pane.dirty());
+}
+
+#[test]
+fn reload_consent_does_not_discard_a_later_edit() {
+    let dir = Sandbox::new();
+    let path = dir.file("reload", "base");
+    let mut ws = Workspace::default();
+    let pane = ws.open(&path).unwrap();
+    pane.edit("mine");
+    fs::write(&path, "remote").unwrap();
+    ws.on_event(
+        &pane,
+        &Event::new(notify::EventKind::Any).add_path(path.clone()),
+    )
+    .unwrap();
+    let revision = pane.revision();
+    pane.edit("newer");
+    assert_eq!(ws.reload_revision(&pane, revision), Err(Error::Cancelled));
+    assert_eq!(&*pane.text(), "newer");
+    assert_eq!(pane.disk(), Disk::Conflict);
+    assert_eq!(fs::read(&path).unwrap(), b"remote");
 }

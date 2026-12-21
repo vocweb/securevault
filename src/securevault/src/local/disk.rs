@@ -1,5 +1,6 @@
+use crate::editor::FileId;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ impl From<io::Error> for Error {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Stage {
+pub enum Stage {
     BeforeWrite,
     PartialWrite,
     BeforeReplace,
@@ -50,38 +51,137 @@ pub enum Check {
     Unreadable,
 }
 
+fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (a.ctime(), a.ctime_nsec()) != (b.ctime(), b.ctime_nsec()) {
+            return Ok(false);
+        }
+    }
+    Ok(FileId::from_metadata(a) == FileId::from_metadata(b)
+        && a.len() == b.len()
+        && a.modified()? == b.modified()?)
+}
+
+pub fn read_stable(
+    path: &Path,
+    mut read: impl FnMut(&mut File, &mut Vec<u8>) -> io::Result<usize>,
+) -> io::Result<(Vec<u8>, FileId)> {
+    let mut bytes = Vec::new();
+    for _ in 0..2 {
+        if !path.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut file = File::open(path)?;
+        let before = file.metadata()?;
+        if !before.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        bytes.clear();
+        bytes
+            .try_reserve(usize::try_from(before.len()).map_err(|_| ErrorKind::OutOfMemory)?)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        read(&mut file, &mut bytes)?;
+        // 上書きは開いたファイルで、名前の差し替えはパスで検出する。
+        // Kiểm tra tệp đang mở để phát hiện ghi đè và đường dẫn để phát hiện đổi tệp.
+        if bytes.len() as u64 == before.len()
+            && same_version(&before, &file.metadata()?)?
+            && same_version(&before, &path.metadata()?)?
+        {
+            return Ok((bytes, FileId::from_metadata(&before)));
+        }
+    }
+    Err(ErrorKind::WouldBlock.into())
+}
+
 #[derive(Clone, Eq, PartialEq)]
-pub(crate) struct Target {
+pub struct Target {
     pub(super) path: PathBuf,
     pub(super) real: PathBuf,
     pub(super) bytes: Option<Arc<Vec<u8>>>,
+    pub(super) id: FileId,
 }
 
 impl Target {
-    pub(crate) fn read(path: &Path) -> Result<Self, Error> {
-        let (real, bytes) = match fs::symlink_metadata(path) {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn id(&self) -> FileId {
+        self.id
+    }
+
+    pub fn exists(&self) -> bool {
+        self.bytes.is_some()
+    }
+
+    pub fn from_read(path: &Path, bytes: Vec<u8>, id: FileId) -> Result<Self, Error> {
+        let real = path.canonicalize()?;
+        let meta = real.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::Io(ErrorKind::InvalidInput));
+        }
+        if FileId::from_metadata(&meta) != id || meta.len() != bytes.len() as u64 {
+            return Err(Error::Io(ErrorKind::WouldBlock));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            real,
+            bytes: Some(Arc::new(bytes)),
+            id,
+        })
+    }
+
+    pub fn read(path: &Path) -> Result<Self, Error> {
+        match fs::symlink_metadata(path) {
             Ok(_) => {
-                let real = path.canonicalize()?;
-                let bytes = fs::read(&real)?;
-                (real, Some(Arc::new(bytes)))
+                let (bytes, id) = read_stable(path, File::read_to_end)?;
+                Self::from_read(path, bytes, id)
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let parent = path.parent().ok_or(Error::Io(ErrorKind::InvalidInput))?;
                 let name = path.file_name().ok_or(Error::Io(ErrorKind::InvalidInput))?;
-                (parent.canonicalize()?.join(name), None)
+                let parent = if parent == Path::new("") {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                Ok(Self {
+                    path: path.to_owned(),
+                    real: parent.canonicalize()?.join(name),
+                    bytes: None,
+                    id: FileId::default(),
+                })
             }
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self {
-            path: path.to_owned(),
-            real,
-            bytes,
-        })
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(super) fn refresh(&self) -> Result<Self, Error> {
+        match Self::read(&self.path) {
+            Err(Error::Io(ErrorKind::NotFound)) => Ok(self.clone().missing()),
+            result => result,
+        }
+    }
+
+    pub(super) fn missing(mut self) -> Self {
+        self.bytes = None;
+        self.id = FileId::default();
+        self
+    }
+
+    pub(super) fn check_absent(&self) -> Result<(), Error> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(_) => Err(Error::Blocked(Disk::Conflict)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub(super) fn publish(
         mut self,
-        bytes: Vec<u8>,
+        bytes: Arc<Vec<u8>>,
         mut checkpoint: impl FnMut(Stage) -> io::Result<()>,
     ) -> Result<Self, Error> {
         let parent = self
@@ -98,7 +198,12 @@ impl Target {
         file.write_all(last)?;
         file.flush()?;
         if self.bytes.is_some() {
-            let permissions = fs::metadata(&self.real)?.permissions();
+            let permissions = fs::metadata(&self.real)
+                .map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => Error::Blocked(Disk::Deleted),
+                    _ => error.into(),
+                })?
+                .permissions();
             if permissions.readonly() {
                 return Err(Error::Io(ErrorKind::PermissionDenied));
             }
@@ -107,8 +212,12 @@ impl Target {
             file.set_permissions(permissions)?;
         }
         file.sync_all()?;
+        let replacement_id = FileId::from_metadata(&file.metadata()?);
         drop(file);
         checkpoint(Stage::BeforeReplace)?;
+        if !self.exists() {
+            self.check_absent()?;
+        }
         let now = Self::read(&self.path)?;
         if now != self {
             return Err(Error::Blocked(if now.bytes.is_none() {
@@ -128,7 +237,10 @@ impl Target {
             }
             temp.owned = false;
         } else {
-            fs::hard_link(&temp.path, &self.real)?;
+            fs::hard_link(&temp.path, &self.real).map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists => Error::Blocked(Disk::Conflict),
+                _ => error.into(),
+            })?;
         }
         let completion = (|| -> io::Result<()> {
             if temp.owned {
@@ -144,7 +256,8 @@ impl Target {
                 .sync_all()?;
             checkpoint(Stage::AfterReplace)
         })();
-        self.bytes = Some(Arc::new(bytes));
+        self.bytes = Some(bytes);
+        self.id = replacement_id;
         let check = match Self::read(&self.path) {
             Ok(actual) if actual == self => Check::Matches,
             Ok(actual) if actual.bytes.is_some() => Check::Different,
