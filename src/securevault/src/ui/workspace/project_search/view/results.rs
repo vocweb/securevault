@@ -276,6 +276,7 @@ impl Workspace {
         let mut item = row()
             .id(("search-row", index))
             .role(Role::TreeItem)
+            .w_full()
             .h(px(24.))
             .rounded(px(5.))
             .hover(move |d| d.bg(hover))

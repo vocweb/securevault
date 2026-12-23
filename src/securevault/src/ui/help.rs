@@ -294,7 +294,7 @@ impl Render for Guide {
                     .on_click(cx.listener(|s, _, w, cx| s.close(w, cx))),
             );
         let (key, glyph) = PAGES[self.page];
-        let mut article = col().w_full().max_w(px(620.)).gap(px(20.)).flex_shrink_0();
+        let mut article = col().w_full().gap(px(20.)).flex_shrink_0();
         if prefs(cx).appearance.vietnamese {
             article = article.child(
                 row()

@@ -107,7 +107,6 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .w_full()
-            .max_w(px(860.))
             .px(px(20.))
             .py(px(16.))
             .gap(px(12.))
