@@ -1,6 +1,6 @@
-SecureVault · Thông báo bổ sung cho bản macOS
+SecureVault: additional notices for macOS
 
-Đọc cùng THIRD_PARTY_NOTICES.txt. Nguồn của từng văn bản nằm ngay trước văn bản đó.
+Read this file alongside THIRD_PARTY_NOTICES.txt. Each notice lists its source first.
 
 accesskit 0.24.1 | https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE.chromium
 accesskit_consumer 0.38.0 | https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium
@@ -201,7 +201,7 @@ SOFTWARE.
 
 gpui_platform_macos 0.3.0 | https://raw.githubusercontent.com/BrainiumLLC/display-link/d2029cec22cb9c2a1b5e91a68e931d29e5fbb2b9/LICENSE-MIT
 seahash 4.1.0 | https://gitlab.redox-os.org/api/v4/projects/redox-os%2Fseahash/repository/files/LICENSE/raw?ref=3088c5c912b70b586d27bf553fbe964e025a2c89
-Redox bổ sung văn bản MIT ở commit ngay sau revision 94b632aeac099031c373599313d5b5f0acbbaec0 của seahash 4.1.0.
+Redox added the MIT license text in the commit immediately after revision 94b632aeac099031c373599313d5b5f0acbbaec0 of seahash 4.1.0.
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -251,10 +251,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-gpui-component 1.0.0 | truy vấn tô màu khối Markdown
-Nguồn ghi trong truy vấn: nvim-treesitter/nvim-treesitter.
-Giấy phép Apache-2.0: xem THIRD_PARTY_NOTICES.txt.
-Revision đối chiếu, không xác nhận là bản sao trực tiếp:
+gpui-component 1.0.0 | Syntax highlighting query for Markdown blocks
+The query credits nvim-treesitter/nvim-treesitter as its source.
+See THIRD_PARTY_NOTICES.txt for the Apache-2.0 license.
+We used the following revision for comparison. We could not confirm whether the query came directly from this revision:
 https://github.com/nvim-treesitter/nvim-treesitter/blob/002084b1bea4311fdac184f080206bf890937d80/queries/markdown/highlights.scm
-Truy vấn của Kit dùng tên capture khác cho tiêu đề và dấu danh sách.
-Giấy phép MIT của grammar Markdown được ghi riêng ở trên.
+The Kit query uses different capture names for headings and list markers.
+The MIT license for the Markdown grammar appears separately above.

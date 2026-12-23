@@ -5918,7 +5918,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "securevault"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "async-channel",
  "block2 0.6.2",

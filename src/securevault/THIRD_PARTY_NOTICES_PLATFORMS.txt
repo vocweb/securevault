@@ -1,13 +1,13 @@
-SecureVault · Bổ sung cho Windows x64 và Linux x64
+SecureVault: additional notices for Windows x64 and Linux x64
 
-Đọc cùng THIRD_PARTY_NOTICES.txt, THIRD_PARTY_NOTICES_DEV.txt và THIRD_PARTY_NOTICES_UPSTREAM.txt.
-Các mục dưới đây bổ sung cho danh mục macOS, gồm cả công cụ build và kiểm thử.
-Các gói có cùng văn bản được nhóm trước bản sao nguyên văn của điều khoản.
+Read this file alongside THIRD_PARTY_NOTICES.txt, THIRD_PARTY_NOTICES_DEV.txt and THIRD_PARTY_NOTICES_UPSTREAM.txt.
+It lists packages beyond those in the macOS inventory, including build and test tools.
+Packages that share the same license text appear together, followed by the full text.
 
-spirv v0.4.0+sdk-1.4.341.0 | Apache-2.0 trong THIRD_PARTY_NOTICES.txt
+spirv v0.4.0+sdk-1.4.341.0 | See THIRD_PARTY_NOTICES.txt for Apache-2.0.
 accesskit_atspi_common v0.19.1, accesskit_unix v0.22.1, accesskit_windows v0.34.0
-Apache-2.0 trong THIRD_PARTY_NOTICES.txt và LICENSE.chromium trong THIRD_PARTY_NOTICES_UPSTREAM.txt
-Nguồn: https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium
+See THIRD_PARTY_NOTICES.txt for Apache-2.0 and THIRD_PARTY_NOTICES_UPSTREAM.txt for LICENSE.chromium.
+Source: https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium
 
 aes v0.9.4 | LICENSE-APACHE
 block-padding v0.4.2 | LICENSE-APACHE
