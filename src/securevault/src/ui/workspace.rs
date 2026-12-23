@@ -980,25 +980,9 @@ impl Workspace {
     }
 
     fn status(&self, cx: &Context<Self>) -> Div {
-        if self.search_selected(self.focused) {
-            return row()
-                .h(px(26.))
-                .px(px(10.))
-                .children(self.project_search_notice(cx));
-        }
         let tab = self.current();
         let doc = &self.docs[tab.doc];
         let p = palette(cx);
-        let pos = doc
-            .editor
-            .read(cx)
-            .pane(tab.view)
-            .read(cx)
-            .cursor_position();
-        let location = tr(cx, "st_ln")
-            .replace("{line}", &(pos.line + 1).to_string())
-            .replace("{column}", &(pos.character + 1).to_string());
-        let dirty = doc.dirty(cx);
         let autosave = if !prefs(cx).autosave {
             "st_autosave_off"
         } else if doc.alert.disk.is_some() {
@@ -1009,7 +993,7 @@ impl Workspace {
             "p04_st_autosave_on"
         };
         let separator = || div().w(px(1.)).h(px(12.)).bg(p.color("border"));
-        row()
+        let bar = row()
             .h(px(26.))
             .flex_shrink_0()
             .pt(px(1.))
@@ -1027,8 +1011,22 @@ impl Workspace {
             .when_some(self.reloaded.as_ref(), |d, (file, _)| {
                 d.child(separator())
                     .child(tr(cx, "p04_st_reloaded").replace("{fileName}", file))
-            })
-            .child(spacer())
+            });
+        if self.search_selected(self.focused) {
+            return bar.children(self.project_search_notice(cx));
+        }
+
+        let pos = doc
+            .editor
+            .read(cx)
+            .pane(tab.view)
+            .read(cx)
+            .cursor_position();
+        let location = tr(cx, "st_ln")
+            .replace("{line}", &(pos.line + 1).to_string())
+            .replace("{column}", &(pos.character + 1).to_string());
+        let dirty = doc.dirty(cx);
+        bar.child(spacer())
             .child(location)
             .child(separator())
             .child(
