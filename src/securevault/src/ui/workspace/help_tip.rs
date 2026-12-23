@@ -64,6 +64,8 @@ impl RenderOnce for HelpButton {
             .role(Role::Button)
             .aria_label(label)
             .track_focus(&state.focus)
+            .cursor_pointer()
+            .on_click(|_, w, cx| w.dispatch_action(Box::new(Help), cx))
             .size(px(22.))
             .justify_center()
             .rounded(px(6.))

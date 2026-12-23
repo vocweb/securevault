@@ -1,6 +1,38 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+pub(crate) fn handle_id(handle: &std::fs::File) -> io::Result<(u64, u64)> {
+    use std::io::ErrorKind;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileInfo {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut FileInfo) -> i32;
+    }
+    // 同じパスに別の項目が作られても、切り取った対象と取り違えない。
+    // Kiểm tra định danh để không di chuyển nhầm mục mới ở cùng đường dẫn.
+    let mut info = std::mem::MaybeUninit::uninit();
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    let index = u64::from(info.index_high) << 32 | u64::from(info.index_low);
+    if index == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    Ok((u64::from(info.volume), index))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileId(Option<(u64, u64)>);
 

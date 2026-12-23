@@ -1,11 +1,13 @@
 use super::*;
 use gpui_kit::base::input::{Editor, EditorLineNumberRenderer, EditorState};
 use gpui_kit::component::{
-    RopeExt, Theme,
+    Colorize, RopeExt, Theme,
     input::GutterStyle,
-    text::{TextViewStyle, markdown},
+    text::{TextView, TextViewState, TextViewStyle},
 };
 mod preview;
+pub(super) use preview::Preview;
+mod whitespace;
 
 const GUTTER: f32 = 44.;
 const NUMBER_INSET: f32 = 10.;
@@ -50,7 +52,15 @@ impl EditorLineNumberRenderer for Numbers {
     }
 }
 
-fn editor(state: &Entity<EditorState>, zoom: f32, window: &Window, cx: &App) -> Div {
+fn editor(
+    state: &Entity<EditorState>,
+    zoom: f32,
+    selection_only: bool,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let settings = &prefs(cx).editor;
+    let zoom = (settings.font_size.unwrap_or(13.) + zoom).max(6.) - 13.;
     let p = palette(cx);
     let border = p.color("border");
     let digits = state.read(cx).text().lines_len().max(1).ilog10() as usize + 1;
@@ -103,6 +113,9 @@ fn editor(state: &Entity<EditorState>, zoom: f32, window: &Window, cx: &App) -> 
     let rule = canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
+            if selection_only {
+                whitespace::paint(&state, zoom, window, cx);
+            }
             let state = state.read(cx);
             let width = state.line_number_width();
             if width > px(0.) {
@@ -138,7 +151,13 @@ fn editor(state: &Entity<EditorState>, zoom: f32, window: &Window, cx: &App) -> 
         .text_color(p.color("editor_foreground"))
         .text_size(px(13. + zoom))
         .line_height(px(20. + zoom))
-        .font_family(Theme::global(cx).mono_font_family.clone())
+        .font_family(
+            settings
+                .font
+                .clone()
+                .map(SharedString::from)
+                .unwrap_or_else(|| Theme::global(cx).mono_font_family.clone()),
+        )
         .child(
             div().size_full().pt(px(8.)).child(
                 div()
@@ -196,6 +215,9 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if !preview && self.search_selected(id) {
+            return self.search_pane(id, window, cx);
+        }
         let pane = &self.panes[&id];
         let doc = &self.docs[tab.doc];
         let state = doc.editor.read(cx).pane(tab.view);
@@ -226,11 +248,11 @@ impl Workspace {
             let left = SplitEditor::surface(&doc.editor)
                 .min_h_0()
                 .overflow_hidden()
-                .child(editor(state, self.zoom, window, cx));
+                .child(editor(state, self.zoom, doc.selection_only, window, cx));
             return root
                 .id(("pane", id))
                 .track_focus(&pane.focus)
-                .when(self.save_error.is_none(), |d| {
+                .when(!self.modal_open(), |d| {
                     d.on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
                         s.focused = id;
                         s.open_paths(paths.paths().to_vec(), false, w, cx);
@@ -252,26 +274,78 @@ impl Workspace {
                     2 => px(18.),
                     _ => base,
                 });
+            let rendered = &self.preview.as_ref().unwrap().state;
+            let hit = rendered.clone();
+            let source = state.clone();
+            let base = doc
+                .path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(std::path::Path::to_owned);
+            let images = base.clone();
+            let warning = p.color("warning");
+            let missing_image = std::sync::OnceLock::new();
+            let owner = cx.weak_entity();
             let preview = col()
                 .id("preview")
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_hidden()
                 .py(px(20.))
                 .px(px(24.))
                 .text_size(px(14.))
                 .line_height(px(21.))
                 .child(
-                    markdown(state.read(cx).value())
+                    TextView::new(rendered)
+                        .scrollable(true)
                         .style(style)
                         .markdown_extensions(preview::extensions())
-                        .link(|_, _| None)
-                        .image_source(|_| {
-                            ImageSource::Image(std::sync::Arc::new(Image::from_bytes(
-                                ImageFormat::Svg,
-                                icons::bytes("CircleAlert").to_vec(),
-                            )))
+                        .on_link_click(move |url, _, w, cx| {
+                            if let Some(path) = preview::local_path(base.as_deref(), url) {
+                                let _ = owner
+                                    .update(cx, |s, cx| s.open_paths(vec![path], false, w, cx));
+                            }
+                        })
+                        .image_source(move |url| {
+                            if let Some(path) = preview::local_path(images.as_deref(), url.as_ref())
+                                .filter(|p| p.is_file())
+                            {
+                                return ImageSource::from(path);
+                            }
+                            // 単独の SVG はビューの文字色を継承しないため、テーマの警告色を埋め込む。
+                            // SVG độc lập không kế thừa màu chữ của view nên cần gắn màu cảnh báo của theme.
+                            let image = missing_image.get_or_init(|| {
+                                let svg = std::str::from_utf8(icons::bytes("CircleAlert"))
+                                    .expect("CircleAlert SVG")
+                                    .replace("currentColor", &warning.to_hex());
+                                std::sync::Arc::new(Image::from_bytes(
+                                    ImageFormat::Svg,
+                                    svg.into_bytes(),
+                                ))
+                            });
+                            ImageSource::Image(image.clone())
                         }),
-                );
+                )
+                .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                    if event.click_count() != 2 || hit.read(cx).is_parsing() {
+                        return;
+                    }
+                    let Some(at) = hit.read(cx).source_offset_for_point(event.position()) else {
+                        return;
+                    };
+                    if hit.read(cx).rendered_text().source() != source.read(cx).value().as_ref() {
+                        return;
+                    }
+                    if let Some(i) = s
+                        .docs
+                        .iter()
+                        .position(|d| d.editor.read(cx).views().any(|(_, v)| v == &source))
+                    {
+                        s.activate(i, id, false, w, cx);
+                        source.update(cx, |state, cx| {
+                            state.set_selected_range(at.offset()..at.offset(), cx)
+                        });
+                    }
+                }));
             (
                 icon("BookOpen", 13., muted),
                 tr(cx, "preview_of").replace("{file}", &self.display_name(tab.doc, cx)),

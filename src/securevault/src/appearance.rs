@@ -1,9 +1,10 @@
+pub mod app_dialog;
 mod editor;
 mod palette;
 #[cfg(test)]
 mod tests;
 
-pub use editor::configure_editor;
+pub use editor::{configure_editor, syntax_language};
 pub use palette::Palette;
 
 use serde_json::Value;

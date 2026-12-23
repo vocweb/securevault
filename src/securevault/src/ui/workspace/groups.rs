@@ -87,9 +87,13 @@ impl Workspace {
     }
 
     pub(super) fn focus_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.hide_project_search(self.focused);
         let tab = self.current();
         let doc = &self.docs[tab.doc];
         let state = doc.editor.read(cx).pane(tab.view).clone();
+        if matches!(self.layout, Layout::Preview(_)) && doc.syntax() == "markdown" {
+            self.layout = Layout::Preview(doc.editor.entity_id());
+        }
         let pane = self.panes.get_mut(&self.focused).unwrap();
         pane.scroll.scroll_to_item(pane.selected);
         state.update(cx, |s, cx| s.focus(w, cx));
@@ -107,7 +111,7 @@ impl Workspace {
         if !self.panes.contains_key(&target) {
             return;
         }
-        let preview = preview && !self.docs[index].pinned;
+        let preview = preview && prefs(cx).editor.preview_tabs && !self.docs[index].pinned;
         let source_pane = self.focused;
         self.focused = target;
         let pane = self.panes.get_mut(&target).unwrap();
@@ -135,23 +139,13 @@ impl Workspace {
                 0
             };
             let state = doc.editor.read(cx).pane(view).clone();
-            let show = doc.whitespace;
             state.update(cx, |s, cx| {
                 if source.is_some() {
                     securevault::appearance::configure_editor(s, palette(cx));
                 }
-                s.set_show_whitespaces(show, w, cx);
-                s.set_line_number(true, w, cx);
-                s.set_soft_wrap(doc.wrap, w, cx);
-                s.set_folding(matches!(doc.token, "ft_md" | "ft_sql" | "ft_php"), w, cx);
-                if let Some(lang) = match doc.token {
-                    "ft_md" => Some("markdown"),
-                    "ft_sql" => Some("sql"),
-                    "ft_php" => Some("php"),
-                    _ => None,
-                } {
-                    s.set_highlighter(lang, cx);
-                }
+                doc.apply_controls(s, w, cx);
+                s.set_folding(true, w, cx);
+                s.set_highlighter(doc.syntax(), cx);
             });
             cx.observe(&state, |_, _, cx| cx.notify()).detach();
             let pane = self.panes.get_mut(&target).unwrap();
@@ -281,7 +275,7 @@ impl Workspace {
 
     pub(super) fn toggle_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let doc = &self.docs[self.current().doc];
-        if doc.token == "ft_md" || matches!(self.layout, Layout::Preview(_)) {
+        if doc.syntax() == "markdown" || matches!(self.layout, Layout::Preview(_)) {
             self.toggle(Layout::Preview(doc.editor.entity_id()), w, cx);
         }
     }
@@ -293,18 +287,30 @@ impl Workspace {
         if previous.split() && !self.layout.split() {
             // ペイン ID は単調増加するため、後から作った側だけを取り出す。
             // ID tăng dần nên chỉ lấy pane được tạo sau để gộp về pane đầu.
-            let (_, second) = self.panes.pop_last().unwrap();
+            let (second_id, second) = self.panes.pop_last().unwrap();
+            let keep = (self.focused == second_id).then(|| second.tab().doc);
             let (&first, pane) = self.panes.iter_mut().next().unwrap();
             self.focused = first;
             for mut tab in second.tabs {
-                if let Some(existing) = pane.tabs.iter_mut().find(|t| t.doc == tab.doc) {
+                let selected = keep == Some(tab.doc);
+                if let Some(i) = pane.tabs.iter().position(|t| t.doc == tab.doc) {
+                    let existing = &mut pane.tabs[i];
+                    if selected {
+                        std::mem::swap(existing, &mut tab);
+                    }
                     existing.preview &= tab.preview;
                     self.docs[tab.doc]
                         .editor
                         .update(cx, |s, cx| s.remove_view(tab.view, cx));
+                    if selected {
+                        pane.select(i);
+                    }
                 } else {
                     tab.preview = false;
                     pane.tabs.push(tab);
+                    if selected {
+                        pane.select(pane.tabs.len() - 1);
+                    }
                 }
             }
         } else if !previous.split() && self.layout.split() {
@@ -323,6 +329,9 @@ impl Workspace {
     }
 
     pub(super) fn cycle_tab(&mut self, delta: isize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.cycle_project_search(delta, w, cx) {
+            return;
+        }
         let p = &self.panes[&self.focused];
         let i = (p.selected as isize + delta).rem_euclid(p.tabs.len() as isize) as usize;
         self.generation += 1;
@@ -343,5 +352,27 @@ impl Workspace {
             .get_or_insert_with(|| cx.new(|cx| find::FindBar::new(editor, tab.view, w, cx)));
         bar.update(cx, |b, cx| action(b, w, cx));
         cx.notify();
+    }
+}
+
+impl Document {
+    pub(super) fn apply_controls(
+        &self,
+        s: &mut gpui_kit::component::input::EditorState,
+        w: &mut Window,
+        cx: &mut Context<gpui_kit::component::input::EditorState>,
+    ) {
+        let settings = &prefs(cx).editor;
+        let tab = gpui_kit::component::input::TabSize {
+            tab_size: settings.tab_size,
+            hard_tabs: settings.hard_tabs,
+        };
+        let lines = settings.line_numbers;
+        let brackets = settings.brackets;
+        s.set_tab_size(tab, cx);
+        s.set_auto_close(brackets, w, cx);
+        s.set_show_whitespaces(self.whitespace, w, cx);
+        s.set_line_number(lines, w, cx);
+        s.set_soft_wrap(self.wrap, w, cx);
     }
 }

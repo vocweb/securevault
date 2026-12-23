@@ -240,11 +240,7 @@ impl FindBar {
             {
                 let _ = this.update(cx, |s, cx| {
                     s.editor.update(cx, |editor, cx| {
-                        let before = editor.pane(view).read(cx).selected_range();
-                        let hit = editor.find_match(view, direction, cx);
-                        if !s.visible && matches!(hit, Ok(Some(range)) if range == before) {
-                            let _ = editor.find_match(view, direction, cx);
-                        }
+                        let _ = editor.find_match(view, direction, cx);
                     });
                 });
             }

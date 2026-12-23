@@ -12,6 +12,14 @@ fn scan(text: &str, query: Query, scopes: Vec<Range<usize>>) -> Search {
 }
 
 #[test]
+fn first_move_skips_an_exact_nonempty_selection_in_both_directions() {
+    for (direction, expected) in [(Direction::Next, 4..7), (Direction::Previous, 8..11)] {
+        let mut search = scan("foo foo foo", Query::literal("foo"), scope(0..11));
+        assert_eq!(search.navigate(0..3, direction).unwrap(), Some(expected));
+    }
+}
+
+#[test]
 fn whole_words_respect_unicode_and_the_document_outside_the_selection() {
     let text = "aone ONE one one_ one日 one\u{301} one";
     let mut query = Query::literal("one");

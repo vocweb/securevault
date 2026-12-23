@@ -86,7 +86,27 @@ impl HighlightStyleResolver for Syntax {
             if let Some(style) = self.0.get(name) {
                 return Some(*style);
             }
-            name = name.rsplit_once('.')?.0;
+            if let Some((parent, _)) = name.rsplit_once('.') {
+                name = parent;
+                continue;
+            }
+            // テーマ固有の指定と親の指定を優先し、未定義の分類だけを補う。
+            // Chỉ dùng màu dự phòng sau khi đã xét tên riêng và nhóm cha của theme.
+            let role = match name {
+                "tag" | "method" | "constructor" | "class" | "module" | "namespace" => "function",
+                "attribute" | "property" | "parameter" | "field" | "identifier" | "label" => {
+                    "variable"
+                }
+                "number" | "float" | "integer" | "boolean" | "constant" | "character" => "string",
+                "conditional" | "repeat" | "exception" | "include" | "directive" | "storage" => {
+                    "keyword"
+                }
+                "operator" | "delimiter" | "bracket" => "punctuation",
+                "documentation" => "comment",
+                "heading" => "title",
+                _ => return None,
+            };
+            return self.0.get(role).copied();
         }
     }
 }

@@ -70,6 +70,7 @@ pub enum SearchError {
     Stale,
     Limit,
     Regex(fancy_regex::Error),
+    Glob(globset::Error),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,12 +94,12 @@ struct Request {
 struct Job(Arc<Request>);
 struct Outcome(Arc<Request>, Result<Matches, SearchError>);
 
-type Edits<'a> = Vec<(Range<usize>, Cow<'a, str>)>;
+pub(crate) type Edits<'a> = Vec<(Range<usize>, Cow<'a, str>)>;
 
 #[derive(Default)]
-struct Matches {
-    ranges: Vec<Range<usize>>,
-    names: Vec<Option<String>>,
+pub(crate) struct Matches {
+    pub(crate) ranges: Vec<Range<usize>>,
+    names: Arc<[Option<String>]>,
     captures: Vec<Option<Range<usize>>>,
 }
 
@@ -110,28 +111,66 @@ impl Job {
 
     fn scan(&self, text: &Rope) -> Result<Matches, SearchError> {
         let query = &self.0.query;
-        let mut hits = Matches::default();
         if query.text.is_empty() {
-            return Ok(hits);
+            return Ok(Matches::default());
         }
         if Arc::strong_count(&self.0) == 1 {
             return Err(SearchError::Stale);
         }
+        Matcher::new(query)?.scan(text, self.0.scopes.iter().cloned(), || {
+            Arc::strong_count(&self.0) == 1
+        })
+    }
+}
+
+pub(crate) struct Matcher {
+    regex: Regex,
+    names: Arc<[Option<String>]>,
+    in_selection: bool,
+    remaining: usize,
+    slots: usize,
+}
+
+impl Matcher {
+    pub(crate) fn new(query: &Query) -> Result<Self, SearchError> {
         let regex = query.compile()?;
-        if regex.captures_len() > 1 {
-            hits.names = regex
+        let names = if regex.captures_len() > 1 {
+            regex
                 .capture_names()
                 .skip(1)
                 .map(|name| name.map(str::to_owned))
-                .collect();
+                .collect()
+        } else {
+            Arc::default()
+        };
+        Ok(Self {
+            regex,
+            names,
+            in_selection: query.in_selection,
+            remaining: query.match_limit,
+            slots: query.byte_limit / size_of::<Option<Range<usize>>>(),
+        })
+    }
+
+    pub(crate) fn scan(
+        &mut self,
+        text: &Rope,
+        scopes: impl IntoIterator<Item = Range<usize>>,
+        canceled: impl Fn() -> bool,
+    ) -> Result<Matches, SearchError> {
+        let mut hits = Matches {
+            ranges: Vec::new(),
+            names: self.names.clone(),
+            captures: Vec::new(),
+        };
+        let scopes = scopes.into_iter();
+        if scopes.size_hint().1 == Some(0) {
+            return Ok(hits);
         }
         // 部分文字列に切り出すと、選択端の単語境界と先読み・後読みが変わる。
         // Cắt chuỗi theo vùng chọn sẽ làm sai biên từ và ngữ cảnh trước, sau vùng chọn.
-        if self.0.scopes.is_empty() {
-            return Ok(hits);
-        }
         let text: Cow<'_, str> = text.slice(..).into();
-        for scope in &self.0.scopes {
+        for scope in scopes {
             if scope.start > scope.end
                 || scope.end > text.len()
                 || !text.is_char_boundary(scope.start)
@@ -139,12 +178,12 @@ impl Job {
             {
                 return Err(SearchError::Stale);
             }
-            if query.in_selection && scope.is_empty() {
+            if self.in_selection && scope.is_empty() {
                 continue;
             }
-            let input = RegexInput::new(text.as_ref()).range(scope.clone());
-            for result in regex.captures_iter_input(input) {
-                if Arc::strong_count(&self.0) == 1 {
+            let input = RegexInput::new(text.as_ref()).range(scope);
+            for result in self.regex.captures_iter_input(input) {
+                if canceled() {
                     return Err(SearchError::Stale);
                 }
                 let captures = result.map_err(SearchError::Regex)?;
@@ -154,12 +193,11 @@ impl Job {
                 }
                 // 多数の捕捉グループがあると、件数だけではメモリ使用量を制限できない。
                 // Chỉ giới hạn số kết quả không đủ khống chế bộ nhớ khi có nhiều nhóm bắt.
-                if hits.ranges.len() == query.match_limit
-                    || hits.captures.len() + hits.names.len()
-                        > query.byte_limit / size_of::<Option<Range<usize>>>()
-                {
-                    return Err(SearchError::Limit);
-                }
+                self.remaining = self.remaining.checked_sub(1).ok_or(SearchError::Limit)?;
+                self.slots = self
+                    .slots
+                    .checked_sub(hits.names.len())
+                    .ok_or(SearchError::Limit)?;
                 hits.ranges.push(range);
                 hits.captures
                     .extend((1..captures.len()).map(|i| captures.get(i).map(|m| m.range())));
@@ -254,6 +292,54 @@ impl Matches {
                 .checked_sub(1)
                 .unwrap_or(self.ranges.len() - 1),
         }
+    }
+}
+
+pub(crate) struct Replacer<'a> {
+    replacement: &'a str,
+    template: Option<Vec<Part<'a>>>,
+    remaining: usize,
+}
+
+impl<'a> Replacer<'a> {
+    pub(crate) fn new(
+        query: &Query,
+        hits: &Matches,
+        replacement: &'a str,
+    ) -> Result<Self, SearchError> {
+        let template = (query.regex && replacement.contains('$'))
+            .then(|| hits.template(replacement))
+            .transpose()?;
+        Ok(Self {
+            replacement,
+            template,
+            remaining: query.byte_limit,
+        })
+    }
+
+    pub(crate) fn edits(
+        &mut self,
+        hits: &Matches,
+        text: &Rope,
+        indices: Range<usize>,
+    ) -> Result<Edits<'a>, SearchError> {
+        if self.template.is_none() {
+            let size = self
+                .replacement
+                .len()
+                .checked_mul(indices.len())
+                .ok_or(SearchError::Limit)?;
+            self.remaining = self.remaining.checked_sub(size).ok_or(SearchError::Limit)?;
+        }
+        indices
+            .map(|i| {
+                let value = match &self.template {
+                    Some(parts) => Cow::Owned(hits.expand(text, i, parts, &mut self.remaining)?),
+                    None => Cow::Borrowed(self.replacement),
+                };
+                Ok((hits.ranges[i].clone(), value))
+            })
+            .collect()
     }
 }
 
@@ -439,7 +525,16 @@ impl Search {
         let index = match self.active.filter(|&i| hits.ranges[i] == selection) {
             Some(i) if direction == Direction::Next => (i + 1) % n,
             Some(i) => (i + n - 1) % n,
-            None => hits.nearest(&selection, direction),
+            None => {
+                let i = hits.nearest(&selection, direction);
+                if selection.is_empty() || hits.ranges[i] != selection {
+                    i
+                } else if direction == Direction::Next {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                }
+            }
         };
         self.active = Some(index);
         Ok(Some(hits.ranges[index].clone()))
@@ -464,21 +559,7 @@ impl Search {
             }
         };
         let query = &self.request.as_ref().unwrap().query;
-        let mut remaining = query.byte_limit;
-        let expand = query.regex && replacement.contains('$');
-        if !expand && replacement.len() > remaining / indices.len() {
-            return Err(SearchError::Limit);
-        }
-        let template = expand.then(|| hits.template(replacement)).transpose()?;
-        indices
-            .map(|i| {
-                let value = match &template {
-                    Some(parts) => Cow::Owned(hits.expand(text, i, parts, &mut remaining)?),
-                    None => Cow::Borrowed(replacement),
-                };
-                Ok((hits.ranges[i].clone(), value))
-            })
-            .collect()
+        Replacer::new(query, hits, replacement)?.edits(hits, text, indices)
     }
 
     pub(super) fn highlight(

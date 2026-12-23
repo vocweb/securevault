@@ -1,7 +1,10 @@
 mod codec;
 mod disk;
+pub mod installation;
 mod policy;
+mod recovery;
 mod schedule;
+pub(crate) use policy::properties;
 
 use crate::editor::FileId;
 use std::fs;
@@ -12,6 +15,7 @@ use std::time::Instant;
 
 pub use codec::Encoding;
 pub use disk::{Check, Disk, Error, Stage, Target, read_stable};
+pub use recovery::{Draft, scan_drafts};
 pub use schedule::Close;
 
 pub enum Request<'a> {
@@ -193,7 +197,15 @@ impl Pane {
         }
     }
     pub fn set_language(&self, language: String) {
-        self.doc().language = language;
+        let mut doc = self.doc();
+        if !doc.closed && doc.language != language {
+            doc.language = language;
+            if doc.dirty() {
+                doc.snapshot_revision = None;
+                doc.next_snapshot
+                    .get_or_insert_with(|| self.origin.elapsed().as_secs().saturating_add(5));
+            }
+        }
     }
     pub fn text(&self) -> Arc<str> {
         self.doc().text.clone()
@@ -236,6 +248,37 @@ impl Pane {
 
     pub fn path(&self) -> Option<PathBuf> {
         self.doc().target.as_ref().map(|t| t.path.clone())
+    }
+
+    pub fn follow_move(&self, moved: &crate::workspace::files::PathMove) -> Result<(), Error> {
+        let _writer = self.draft_writer.lock().unwrap();
+        let mut doc = self.doc();
+        if doc.closed || doc.saving || doc.pending.is_some() {
+            return Err(Error::Cancelled);
+        }
+        let Some(target) = doc.target.as_mut() else {
+            return Ok(());
+        };
+        let Some(path) = moved.rebase(&target.path) else {
+            return Ok(());
+        };
+        let real = path.canonicalize()?;
+        if FileId::from_metadata(&real.metadata()?) != target.id {
+            return Err(Error::Blocked(Disk::Conflict));
+        }
+        // 外部変更を保存済みとみなさないよう、移動前の内容を比較基準に残す。
+        // Giữ mốc nội dung trước khi di chuyển để không coi sửa đổi bên ngoài là nội dung đã lưu.
+        #[cfg(unix)]
+        {
+            target.parent_id = FileId::from_metadata(&real.parent().unwrap().metadata()?);
+        }
+        target.path = path;
+        target.real = real;
+        doc.snapshot_revision = None;
+        if doc.dirty() {
+            doc.next_snapshot = Some(0);
+        }
+        Ok(())
     }
 
     fn mark_disk(&self, doc: &mut Document, disk: Disk) {
@@ -316,11 +359,17 @@ pub struct SaveJob {
 }
 
 impl SaveJob {
-    pub fn run_for_editor(mut self, root: Option<&Path>) -> Result<(), Error> {
+    pub fn run_for_editor(mut self, root: Option<&Path>, user: Option<&Path>) -> Result<(), Error> {
         if self.original.is_some() {
             return self.run(|_| Ok(()));
         }
-        let result = policy::apply(&self.target.path, root, &mut self.text, &mut self.newline);
+        let result = policy::apply(
+            &self.target.path,
+            root,
+            user,
+            &mut self.text,
+            &mut self.newline,
+        );
         if let Err(error) = result {
             self.pane.doc().saving = false;
             return Err(error);
@@ -387,6 +436,10 @@ impl Workspace {
         let id = (time << 64)
             | (u128::from(std::process::id()) << 32)
             | u128::from(NEXT.fetch_add(1, Ordering::Relaxed));
+        self.attach_with_id(doc, id)
+    }
+
+    fn attach_with_id(&mut self, doc: Document, id: u128) -> Pane {
         let pane = Pane {
             state: Arc::new(Mutex::new(doc)),
             draft_writer: Arc::default(),
@@ -590,7 +643,7 @@ impl Workspace {
         pane.doc().saving = true;
         // 再試行で現在の編集内容を保存すると、確認された版より新しい編集まで公開される。
         // Ghi nội dung hiện tại khi thử lại sẽ công bố cả phần sửa mới hơn bản đã xác nhận.
-        let result = if current.real != write.before.real {
+        let result = if !current.same_location(&write.before) {
             Err(Error::Blocked(Disk::Conflict))
         } else if current.bytes.as_ref() == Some(&write.bytes) {
             Ok(current)

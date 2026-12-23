@@ -1,5 +1,11 @@
 pub(super) fn bytes(name: &str) -> &'static [u8] {
     match name {
+        "ArrowLeft" => include_bytes!("../../assets/icons/lucide/arrow-left.svg"),
+        "ArrowRight" => include_bytes!("../../assets/icons/lucide/arrow-right.svg"),
+        "Delete" => include_bytes!("../../assets/icons/lucide/trash-2.svg"),
+        "Files" => include_bytes!("../../assets/icons/lucide/files.svg"),
+        "Languages" => include_bytes!("../../assets/icons/lucide/languages.svg"),
+        "Rocket" => include_bytes!("../../assets/icons/lucide/rocket.svg"),
         "BookOpen" => include_bytes!("../../assets/icons/lucide/book-open.svg"),
         "Check" => include_bytes!("../../assets/icons/lucide/check.svg"),
         "ChevronDown" => include_bytes!("../../assets/icons/lucide/chevron-down.svg"),

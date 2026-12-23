@@ -559,6 +559,35 @@ fn conflict_survives_failed_overwrite_and_save_as_then_resolves_to_a_new_path() 
 
 #[cfg(unix)]
 #[test]
+fn absent_save_as_target_is_bound_to_the_selected_directory() {
+    for link in [false, true] {
+        let dir = Sandbox::new();
+        let source = dir.file("source", "original");
+        let selected = dir.0.join("selected");
+        let other = dir.0.join("other");
+        fs::create_dir(&selected).unwrap();
+        let path = selected.join("copy");
+        let mut ws = Workspace::default();
+        let pane = ws.open(&source).unwrap();
+        pane.edit("private");
+        let target = Target::read(&path).unwrap();
+        fs::rename(&selected, dir.0.join("previous")).unwrap();
+        if link {
+            fs::create_dir(&other).unwrap();
+            symlink(&other, &selected).unwrap();
+        } else {
+            fs::create_dir(&selected).unwrap();
+        }
+        assert!(ws.save(&pane, Request::Confirmed(target)).is_err());
+        assert_eq!(fs::read_dir(&selected).unwrap().count(), 0);
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert_eq!(pane.path().as_deref(), Some(source.as_path()));
+        assert!(pane.dirty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn symlink_retargeted_to_identical_content_before_replace_does_not_redirect_a_save() {
     let dir = Sandbox::new();
     let a = dir.file("a", "base");
@@ -632,7 +661,7 @@ fn deadlines_follow_edits_not_focus_and_survive_cancel() {
 }
 
 #[test]
-fn batch_deduplicates_continues_errors_but_stops_at_cancel() {
+fn batch_stops_at_first_error_or_cancel_and_keeps_prior_saves() {
     let dir = Sandbox::new();
     let mut ws = Workspace::default();
     let a = ws.new_text();
@@ -652,19 +681,19 @@ fn batch_deduplicates_continues_errors_but_stops_at_cancel() {
             _ => Request::Cancel,
         }
     });
+    assert_eq!(batch, vec![(0, Error::Io(ErrorKind::NotFound))]);
+    assert_eq!(calls, 1);
+    assert!(a.dirty() && b.dirty() && c.dirty());
+    assert!(!out.exists());
+    let mut requests = [Request::As(&out), Request::Cancel].into_iter();
     assert_eq!(
-        batch,
-        vec![(0, Error::Io(ErrorKind::NotFound)), (3, Error::Cancelled)]
+        ws.save_all(&[&a, &a, &b, &c], |_| requests.next().unwrap()),
+        vec![(2, Error::Cancelled)]
     );
-    assert!(a.dirty() && !b.dirty() && c.dirty());
-    a.edit("again");
-    assert_eq!(
-        ws.save_all(&[&a, &b, &c], |_| Request::Cancel),
-        vec![(0, Error::Cancelled)]
-    );
-    assert_eq!(fs::read(out).unwrap(), b"new");
+    assert!(!a.dirty() && b.dirty() && c.dirty());
+    assert_eq!(fs::read(&out).unwrap(), b"new");
     assert!(
-        ws.close(&[&a, &c], Close::Save, |_| Request::As(&missing))
+        ws.close(&[&b, &c], Close::Save, |_| Request::As(&missing))
             .is_err()
     );
     ws.tick(5, &dir.0).unwrap();
@@ -952,6 +981,37 @@ fn background_open_rejects_replaced_identity_even_at_same_length() {
         Target::from_read(&path, bytes, id).err(),
         Some(Error::Io(ErrorKind::WouldBlock))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_neither_writes_nor_confirms_a_file_in_a_swapped_directory() {
+    for replacement in ["base", "edited"] {
+        let dir = Sandbox::new();
+        let folder = dir.0.join("selected");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("note");
+        fs::write(&path, "base").unwrap();
+        let mut ws = Workspace::default();
+        let pane = ws.open(&path).unwrap();
+        pane.edit("edited");
+        let result = ws.save_with(&pane, Request::Save, |stage| {
+            if stage == Stage::AfterReplace {
+                return Err(io::Error::other("sync"));
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::AfterReplace(..))));
+        fs::rename(&folder, dir.0.join("original")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(&path, replacement).unwrap();
+
+        assert_eq!(ws.retry(&pane), Err(Error::Blocked(Disk::Conflict)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), replacement);
+        assert_eq!(pane.disk(), Disk::Conflict);
+        assert!(pane.dirty());
+        assert_eq!(&*pane.text(), "edited");
+    }
 }
 
 #[test]

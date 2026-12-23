@@ -1,4 +1,88 @@
 use super::*;
+use std::path::Path;
+
+pub(in crate::ui::workspace) struct Preview {
+    pub(super) state: Entity<TextViewState>,
+    source: EntityId,
+    revision: u64,
+    cursor: Option<usize>,
+    _subscription: Subscription,
+}
+
+pub(super) fn local_path(base: Option<&Path>, url: &str) -> Option<PathBuf> {
+    let raw = url.split(['#', '?']).next()?.trim();
+    if raw.is_empty() || raw.contains(':') || raw.starts_with(['/', '\\']) || raw.contains('\\') {
+        return None;
+    }
+    let relative = PathBuf::from(raw.replace("%20", " "));
+    Some(base?.join(relative))
+}
+
+impl Workspace {
+    pub(in crate::ui::workspace) fn sync_preview(&mut self, cx: &mut Context<Self>) {
+        let Layout::Preview(source) = self.layout else {
+            self.preview = None;
+            return;
+        };
+        let Some(tab) = self
+            .panes
+            .values()
+            .flat_map(|p| &p.tabs)
+            .find(|t| self.docs[t.doc].editor.entity_id() == source)
+        else {
+            self.layout = Layout::Single;
+            self.preview = None;
+            return;
+        };
+        let editor = self.docs[tab.doc].editor.read(cx);
+        let revision = editor.generation();
+        let input = editor.pane(tab.view).clone();
+        if self.preview.as_ref().is_none_or(|p| p.source != source) {
+            let value = input.read(cx).value();
+            let state = cx.new(|cx| TextViewState::markdown(&value, cx).hit_testable(true));
+            let sub = cx.observe(&state, |_, _, cx| cx.notify());
+            self.preview = Some(Preview {
+                state,
+                source,
+                revision,
+                cursor: None,
+                _subscription: sub,
+            });
+        }
+        let p = self.preview.as_mut().unwrap();
+        if p.revision != revision {
+            let value = input.read(cx).value();
+            p.state.update(cx, |s, cx| s.set_text(&value, cx));
+            p.revision = revision;
+            p.cursor = None;
+        }
+        let at = input.read(cx).selected_range().end;
+        if p.cursor != Some(at) && !p.state.read(cx).is_parsing() {
+            p.cursor = Some(at);
+            let text = p.state.read(cx).rendered_text();
+            let source = text.source();
+            let span = if at == source.len() {
+                // 末尾の改行は描画されないので、直前の文字を表示する。
+                // Dấu xuống dòng cuối không được vẽ nên cuộn tới ký tự đứng trước.
+                let end = source.trim_end().len();
+                source[..end]
+                    .char_indices()
+                    .next_back()
+                    .map(|(i, _)| i..end)
+            } else {
+                source
+                    .get(at..)
+                    .and_then(|s| s.chars().next())
+                    .map(|ch| at..at + ch.len_utf8())
+            };
+            if let Some(range) = span.and_then(|span| text.range_for_source(span)) {
+                p.state.update(cx, |s, cx| {
+                    let _ = s.reveal_range(range, cx);
+                });
+            }
+        }
+    }
+}
 use gpui_kit::component::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, markdown_ast::Node,
 };
@@ -78,7 +162,7 @@ fn parse(node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
                 .join("\n");
             (Block::Tasks(rows), text.into())
         }
-        Node::Code(code) => {
+        Node::Code(code) if code.lang.is_none() => {
             let text = SharedString::from(code.value.clone());
             (Block::Code(text.clone()), text)
         }

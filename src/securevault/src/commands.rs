@@ -13,13 +13,13 @@ pub enum Command {
     Comment,
 }
 
-fn occurrence(text: &str, selections: &mut Selections, previous: bool) {
+fn occurrence(text: &str, selections: &mut Selections, previous: bool, whole: bool) {
+    static WORD: std::sync::LazyLock<fancy_regex::Regex> =
+        std::sync::LazyLock::new(|| fancy_regex::Regex::new(r"\w+").unwrap());
     let Some((active, _)) = selections.first_mut() else {
         return;
     };
     if active.start == active.end {
-        static WORD: std::sync::LazyLock<fancy_regex::Regex> =
-            std::sync::LazyLock::new(|| fancy_regex::Regex::new(r"\w+").unwrap());
         if let Some(word) = WORD
             .find_iter(text)
             .flatten()
@@ -34,6 +34,15 @@ fn occurrence(text: &str, selections: &mut Selections, previous: bool) {
     let start = active.start;
     let end = active.end;
     let free = |offset: &usize| {
+        if whole {
+            static BOUNDARY: std::sync::LazyLock<fancy_regex::Regex> =
+                std::sync::LazyLock::new(|| fancy_regex::Regex::new(r"\b").unwrap());
+            if ![*offset, *offset + needle.len()].into_iter().all(
+                |at| matches!(BOUNDARY.find_from_pos(text, at), Ok(Some(m)) if m.start() == at),
+            ) {
+                return false;
+            }
+        }
         selections
             .iter()
             .all(|(r, _)| *offset >= r.end || *offset + needle.len() <= r.start)
@@ -184,18 +193,25 @@ impl SplitEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = self.slots.get(pane).and_then(Option::as_ref) else {
+        let Some(slot) = self.slots.get_mut(pane).and_then(Option::as_mut) else {
             return;
         };
-        let view = view.pane.clone();
+        let view = slot.pane.clone();
         let before = view.read(cx).selections();
         let text = self.history[self.current].text.to_string();
         if matches!(cmd, Command::Next | Command::Previous) {
+            let whole = before.first().is_some_and(|(r, _)| r.is_empty())
+                || (slot.whole_occurrences && before == slot.selections);
             let mut ranges = before;
-            occurrence(&text, &mut ranges, cmd == Command::Previous);
-            view.update(cx, |s, cx| s.set_selections(ranges, cx));
+            occurrence(&text, &mut ranges, cmd == Command::Previous, whole);
+            view.update(cx, |s, cx| {
+                s.set_selections(ranges, cx);
+                slot.selections = s.selections();
+                slot.whole_occurrences = whole;
+            });
             return;
         }
+        slot.whole_occurrences = false;
         let mut groups: Vec<Range<usize>> = Vec::new();
         let mut ordered = before.clone();
         ordered.sort_unstable_by_key(|(r, _)| r.start);
@@ -220,7 +236,7 @@ impl SplitEditor {
         let mut delta = 0isize;
         for block in groups {
             let Some((range, replacement)) = transform(&text, block.clone(), cmd, language) else {
-                return;
+                continue;
             };
             let start = range.start.saturating_add_signed(delta);
             let offset = match cmd {
@@ -271,7 +287,7 @@ mod tests {
     #[test]
     fn combining_mark_and_mixed_line_endings_stay_with_their_text() {
         let mut ranges = vec![(0..0, false)];
-        occurrence("a\u{301} b", &mut ranges, false);
+        occurrence("a\u{301} b", &mut ranges, false, true);
         assert_eq!(ranges[0].0, 0..3);
         assert_eq!(
             transform("A\nB\r\n", 0..2, Command::DuplicateDown, "")
@@ -283,11 +299,20 @@ mod tests {
     }
 
     #[test]
+    fn cursor_words_skip_substrings_but_explicit_selections_keep_them() {
+        for (whole, expected) in [(true, 11..14), (false, 4..7)] {
+            let mut ranges = vec![(0..3, false)];
+            occurrence("foo foobar foo", &mut ranges, false, whole);
+            assert_eq!(ranges[0].0, expected);
+        }
+    }
+
+    #[test]
     fn unicode_occurrences_wrap_without_reselecting() {
         let mut selections = vec![(4..7, false)];
-        occurrence("日 日 日", &mut selections, true);
+        occurrence("日 日 日", &mut selections, true, true);
         assert_eq!(selections[0].0, 0..3);
-        occurrence("日 日 日", &mut selections, false);
+        occurrence("日 日 日", &mut selections, false, true);
         assert_eq!(selections[0].0, 8..11);
     }
     #[test]
