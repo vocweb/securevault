@@ -326,6 +326,17 @@ pub fn window_options(w: f32, h: f32, cx: &App) -> WindowOptions {
     }
 }
 
+pub fn workspace_options(cx: &App) -> WindowOptions {
+    let mut options = window_options(1280., 800., cx);
+    if let Some(bar) = &mut options.titlebar {
+        bar.title = Some(tr(cx, "app_name").into());
+        bar.appears_transparent = true;
+    }
+    options.app_owns_titlebar_drag = true;
+    options.window_decorations = Some(WindowDecorations::Client);
+    options
+}
+
 fn prefs(cx: &App) -> &Preferences {
     cx.global::<Preferences>()
 }

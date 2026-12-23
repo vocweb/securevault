@@ -556,31 +556,49 @@ impl Workspace {
         self.activate(index, self.focused, false, w, cx);
     }
 
-    fn title(&self, cx: &Context<Self>) -> Div {
+    fn title(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = palette(cx);
-        row()
+        let bar = component::TitleBar::new()
             .h(px(38.))
-            .flex_shrink_0()
             .pl(px(if cfg!(target_os = "macos") { 88. } else { 12. }))
-            .pr(px(10.))
+            .pr(px(if cfg!(target_os = "macos") { 10. } else { 0. }))
             .bg(p.color("title_bar"))
+            .on_close_window(cx.listener(|s, _, w, cx| {
+                s.close_request(save::Closing::Window, w, cx);
+            }))
             .child(
-                tool("toggle_sidebar", "PanelLeft", 24., false, cx).on_click(cx.listener(
-                    |s, _, _, cx| {
+                tool("toggle_sidebar", "PanelLeft", 24., false, cx)
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                    .on_click(cx.listener(|s, _, _, cx| {
                         s.sidebar = !s.sidebar;
                         cx.notify();
-                    },
-                )),
-            )
-            .child(
-                spacer()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    })),
             )
             .child(
                 tool("settings", "Settings", 24., false, cx)
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                     .on_click(|_, _, cx| settings::open(cx)),
-            )
+            );
+        let server_title =
+            cfg!(target_os = "linux") && matches!(w.window_decorations(), Decorations::Server);
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(bar)
+            .when(!server_title, |outer| {
+                outer.child(
+                    row()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.color("foreground"))
+                        .child(tr(cx, "app_name")),
+                )
+            })
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> Div {
@@ -1252,7 +1270,7 @@ impl Render for Workspace {
                         cx.listener(|s, _: &DarkMode, w, cx| s.set_mode(Choice::Dark, w, cx)),
                     )
             })
-            .child(self.title(cx))
+            .child(self.title(w, cx))
             .child(
                 div()
                     .flex()

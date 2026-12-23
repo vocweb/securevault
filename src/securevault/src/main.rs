@@ -37,22 +37,18 @@ fn main() -> std::io::Result<()> {
             }
         })
         .detach();
-        let pending = open_window(
-            ui::window_options(1280., 800., cx),
-            cx,
-            move |window, cx| {
-                cx.activate(true);
-                window.activate_window();
-                cx.new(|cx| {
-                    let mut workspace = ui::Workspace::new(path, text, folder, window, cx);
-                    workspace.recover_drafts(resume, first, window, cx);
-                    if !remaining.is_empty() {
-                        workspace.open_paths(remaining, false, window, cx);
-                    }
-                    workspace
-                })
-            },
-        );
+        let pending = open_window(ui::workspace_options(cx), cx, move |window, cx| {
+            cx.activate(true);
+            window.activate_window();
+            cx.new(|cx| {
+                let mut workspace = ui::Workspace::new(path, text, folder, window, cx);
+                workspace.recover_drafts(resume, first, window, cx);
+                if !remaining.is_empty() {
+                    workspace.open_paths(remaining, false, window, cx);
+                }
+                workspace
+            })
+        });
         cx.spawn(async move |cx| {
             if let Err(error) = pending.await {
                 eprintln!("{error}");

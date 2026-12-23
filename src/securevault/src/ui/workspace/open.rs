@@ -414,13 +414,12 @@ impl Workspace {
                             s.expand(path, true, w, cx);
                         } else {
                             let folder = path.clone();
-                            let pending =
-                                open_window(window_options(1280., 800., cx), cx, move |w, cx| {
-                                    w.activate_window();
-                                    cx.new(|cx| {
-                                        Workspace::new(None, Loaded::default(), Some(path), w, cx)
-                                    })
-                                });
+                            let pending = open_window(workspace_options(cx), cx, move |w, cx| {
+                                w.activate_window();
+                                cx.new(|cx| {
+                                    Workspace::new(None, Loaded::default(), Some(path), w, cx)
+                                })
+                            });
                             cx.spawn_in(w, async move |this, cx| {
                                 if pending.await.is_err() {
                                     let _ = this.update_in(cx, |s, w, cx| {
