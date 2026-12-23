@@ -10,29 +10,32 @@ name = "securevault"
 path = "src/main.rs"
 
 [dependencies]
+async-channel = "=2.5.0"
 ec4rs = "=1.2.0"
 encoding_rs = "=0.8.44"
 fancy-regex = "=0.21.0"
+globset = "=0.4.22"
+ignore = "=0.4.35"
 gpui-kit = { version = "=1.0.0", default-features = false, features = [
     "gpui-pre",
     "component",
     "assets",
-    "tree-sitter-markdown",
+    "tree-sitter-languages",
     "tree-sitter-markdown-inline",
-    "tree-sitter-html",
-    "tree-sitter-php",
-    "tree-sitter-sql",
 ] }
 notify = "=9.0.0"
 serde_json = "=1.0.157"
+tree-sitter = "=0.27.2"
 tree-sitter-php = "=0.24.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "=0.6.2"
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "NSAlert", "NSApplication", "NSButton", "NSButtonCell", "NSControl",
-    "NSPopUpButton", "NSSavePanel", "NSView", "NSWindow", "block2",
+    "NSSavePanel", "NSView", "NSWindow", "block2",
 ] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSString", "NSURL", "std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSError", "NSFileManager", "NSString", "NSURL", "std"] }
 raw-window-handle = "=0.6.2"
