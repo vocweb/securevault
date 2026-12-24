@@ -1,23 +1,72 @@
 use super::*;
+mod controls;
+mod keymap;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
 };
+pub(super) use keymap::{bound_action, install_keymap, keymap, keymap_mut, shortcut_label};
 
 pub(super) fn open(cx: &mut App) {
+    open_at(None, false, cx);
+}
+
+pub(super) fn open_keymap(cx: &mut App) {
+    open_at(Some("set_keymap"), false, cx);
+}
+
+pub(super) fn open_about(cx: &mut App) {
+    open_at(Some("set_about"), false, cx);
+}
+
+pub(super) fn import_theme(cx: &mut App) {
+    open_at(Some("set_general"), true, cx);
+}
+
+fn open_at(page: Option<&'static str>, import: bool, cx: &mut App) {
     if prefs(cx).opening {
         return;
     }
     if let Some(handle) = prefs(cx).settings
-        && handle.update(cx, |_, w, _| w.activate_window()).is_ok()
+        && handle
+            .update(cx, |_, w, cx| {
+                w.activate_window();
+                if let Some(page) = page
+                    && let Ok(view) = gpui_kit::base::Root::read(w, cx)
+                        .view()
+                        .clone()
+                        .downcast::<Settings>()
+                {
+                    view.update(cx, |s, cx| {
+                        if s.review.is_none() && s.error.is_none() && !s.keys.confirming() {
+                            s.search
+                                .update(cx, |search, cx| search.set_value("", w, cx));
+                            s.select_page(page, w, cx);
+                            if import {
+                                s.pick(cx);
+                            }
+                        }
+                    });
+                }
+            })
+            .is_ok()
     {
         return;
     }
     cx.global_mut::<Preferences>().opening = true;
-    let pending = open_window(window_options(980., 720., cx), cx, |w, cx| {
-        cx.new(|cx| Settings::new(w, cx))
+    let pending = open_window(window_options(980., 720., cx), cx, move |w, cx| {
+        cx.new(|cx| {
+            let mut settings = Settings::new(w, cx);
+            if let Some(page) = page {
+                settings.select_page(page, w, cx);
+            }
+            if import {
+                settings.pick(cx);
+            }
+            settings
+        })
     });
     cx.spawn(async move |cx| {
         let result = pending.await;
@@ -126,7 +175,11 @@ fn theme_label(template: &str, values: &[(&str, &str)]) -> String {
 }
 
 struct Settings {
-    files: bool,
+    page: &'static str,
+    keys: keymap::Page,
+    licenses: Option<Entity<TextareaState>>,
+    number: Option<(&'static str, Entity<InputState>, Subscription)>,
+    fonts: Vec<SharedString>,
     focus: FocusHandle,
     dialog_focus: DialogFocus,
     focus_primary: bool,
@@ -272,6 +325,66 @@ fn alert(kind: &'static str, title: String, detail: impl IntoElement, cx: &App) 
         )
 }
 
+const SECTIONS: [(&str, &str, &[&str]); 5] = [
+    (
+        "set_general",
+        "Settings",
+        &[
+            "o_lang",
+            "o_appearance",
+            "o_theme_l",
+            "o_theme_d",
+            "o_import_theme",
+        ],
+    ),
+    (
+        "set_editor",
+        "Type",
+        &[
+            "o_font",
+            "o_font_size",
+            "o_tab",
+            "o_hardtabs",
+            "o_wrap",
+            "o_lines",
+            "o_ws",
+            "o_brackets",
+            "o_preview_tabs",
+        ],
+    ),
+    (
+        "set_files",
+        "Save",
+        &[
+            "o_autosave",
+            "o_trim",
+            "o_final",
+            "o_eol",
+            "o_enc",
+            "o_editorconfig",
+            "o_restore",
+        ],
+    ),
+    (
+        "set_keymap",
+        "Keyboard",
+        &["open_keymap", "reset_default", "km_search", "km_test"],
+    ),
+    ("set_about", "Info", &["ab_licenses"]),
+];
+
+const LICENSES: &str = concat!(
+    include_str!("../../THIRD_PARTY_NOTICES.txt"),
+    "\n\n",
+    include_str!("../../THIRD_PARTY_NOTICES_GRAMMARS.txt"),
+    "\n\n",
+    include_str!("../../THIRD_PARTY_NOTICES_PLATFORMS.txt"),
+    "\n\n",
+    include_str!("../../THIRD_PARTY_NOTICES_DEV.txt"),
+    "\n\n",
+    include_str!("../../THIRD_PARTY_NOTICES_UPSTREAM.txt"),
+);
+
 impl Settings {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
@@ -279,7 +392,11 @@ impl Settings {
         let search = cx.new(|cx| InputState::new(w, cx));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         Self {
-            files: false,
+            page: "set_general",
+            keys: keymap::Page::new(w, cx),
+            licenses: None,
+            number: None,
+            fonts: Vec::new(),
             focus,
             dialog_focus: DialogFocus::new(cx),
             focus_primary: false,
@@ -290,6 +407,67 @@ impl Settings {
             generation: 0,
         }
     }
+    fn select_page(&mut self, key: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        self.licenses = None;
+        self.page = key;
+        if key == "set_editor" && self.fonts.is_empty() {
+            self.fonts = controls::monospace(cx);
+        }
+        if key == "set_keymap" {
+            self.keys.reload(w, cx);
+        }
+        cx.notify();
+    }
+
+    fn about(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let Some(text) = &self.licenses else {
+            return securevault::settings::keymap::about(
+                palette(cx),
+                |key| tr(cx, key).into(),
+                cx.listener(|s, _, w, cx| {
+                    let text = cx.new(|cx| TextareaState::new(w, cx).soft_wrap(true));
+                    text.update(cx, |text, cx| text.set_value(LICENSES, w, cx));
+                    w.focus(&text.focus_handle(cx), cx);
+                    s.licenses = Some(text);
+                    cx.notify();
+                }),
+            );
+        };
+        col()
+            .size_full()
+            .px(px(32.))
+            .py(px(24.))
+            .gap(px(16.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr(cx, "ab_licenses")),
+                    )
+                    .child(
+                        button("ab_back", None, false, window, cx).on_click(cx.listener(
+                            |s, _, w, cx| {
+                                w.focus(&s.focus, cx);
+                                s.select_page("set_about", w, cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    Textarea::new(text)
+                        .aria_label(tr(cx, "ab_licenses"))
+                        .readonly(true)
+                        .size_full()
+                        .rounded(px(8.))
+                        .bg(palette(cx).color("background")),
+                ),
+            )
+    }
+
     fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.review = None;
@@ -652,82 +830,6 @@ impl Settings {
                 )))
             })
             .child(group)
-    }
-    fn files(&self, cx: &Context<Self>) -> Div {
-        let p = palette(cx);
-        let enabled = prefs(cx).autosave;
-        let toggle = row()
-            .id("autosave")
-            .role(Role::Switch)
-            .aria_label(tr(cx, "o_autosave"))
-            .w(px(32.))
-            .h(px(18.))
-            .flex_shrink_0()
-            .p(px(2.))
-            .rounded(px(9.))
-            .bg(p.color(if enabled { "primary" } else { "switch" }))
-            .when(enabled, |d| d.justify_end())
-            .cursor_pointer()
-            .child(
-                div()
-                    .size(px(14.))
-                    .rounded(px(7.))
-                    .bg(p.color("primary_foreground"))
-                    .shadow_sm(),
-            )
-            .on_click(cx.listener(|s, _, _, cx| {
-                let enabled = !prefs(cx).autosave;
-                let result = config_file().and_then(|f| {
-                    let path = f.with_file_name("autosave.json");
-                    std::fs::create_dir_all(path.parent()?).ok()?;
-                    securevault::local::Workspace::default()
-                        .set_autosave(&path, enabled)
-                        .ok()
-                });
-                if result.is_some() {
-                    cx.global_mut::<Preferences>().autosave = enabled;
-                } else {
-                    s.error = Some((None, SettingsError::Save));
-                }
-                cx.notify();
-            }));
-        col()
-            .p(px(24.))
-            .px(px(32.))
-            .gap(px(16.))
-            .child(
-                div()
-                    .text_size(px(20.))
-                    .line_height(px(23.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr(cx, "set_files")),
-            )
-            .child(
-                row()
-                    .min_h(px(44.))
-                    .py(px(8.))
-                    .px(px(14.))
-                    .gap(px(16.))
-                    .border_1()
-                    .border_color(p.color("border"))
-                    .rounded(px(10.))
-                    .bg(p.color("background"))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(tr(cx, "o_autosave"))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .text_color(p.color("muted_foreground"))
-                                    .child(tr(cx, "o_autosave_d")),
-                            ),
-                    )
-                    .child(toggle),
-            )
     }
 
     fn dialog(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -1117,6 +1219,29 @@ impl Render for Settings {
         } else if let Some(previous) = self.dialog_focus.previous.take() {
             w.focus(&previous, cx);
         }
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let visible = SECTIONS.map(|(key, _, labels)| {
+            query.is_empty()
+                || tr(cx, key).to_lowercase().contains(&query)
+                || labels
+                    .iter()
+                    .any(|label| tr(cx, label).to_lowercase().contains(&query))
+        });
+        let sections = || {
+            SECTIONS
+                .into_iter()
+                .zip(visible)
+                .filter_map(|(row, show)| show.then_some(row))
+        };
+        let first = sections().next();
+        if let Some((page, _, _)) = first
+            && !sections().any(|section| section.0 == self.page)
+        {
+            self.select_page(page, w, cx);
+        }
+        if self.page == "set_keymap" {
+            self.keys.translate(w, cx);
+        }
         let p = palette(cx);
         let search_label = tr(cx, "set_search");
         // Kit はヒントと補助文字に同じ色を使うため、空欄のヒントだけを分ける。
@@ -1158,39 +1283,25 @@ impl Render for Settings {
                         .prefix(search_icon),
                 ),
             )
-            .children(
-                [
-                    ("set_general", "Settings"),
-                    ("set_editor", "Type"),
-                    ("set_files", "Save"),
-                    ("set_keymap", "Keyboard"),
-                    ("set_about", "Info"),
-                ]
-                .map(|(key, glyph)| {
-                    row()
-                        .h(px(30.))
-                        .px(px(10.))
-                        .gap(px(8.))
-                        .rounded(px(6.))
-                        .id(key)
-                        .when(
-                            key == if self.files {
-                                "set_files"
-                            } else {
-                                "set_general"
-                            },
-                            |d| d.bg(p.color("sidebar_selected")),
-                        )
-                        .when(matches!(key, "set_files" | "set_general"), |d| {
-                            d.cursor_pointer().on_click(cx.listener(move |s, _, _, cx| {
-                                s.files = key == "set_files";
-                                cx.notify();
-                            }))
-                        })
-                        .child(icon(glyph, 15., p.color("muted_foreground")))
-                        .child(tr(cx, key))
-                }),
-            );
+            .children(sections().map(|(key, glyph, _)| {
+                row()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .id(key)
+                    .when(key == self.page, |d| d.bg(p.color("sidebar_selected")))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .aria_label(tr(cx, key))
+                    .aria_selected(key == self.page)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.select_page(key, w, cx);
+                    }))
+                    .child(icon(glyph, 15., p.color("muted_foreground")))
+                    .child(tr(cx, key))
+            }));
         div()
             .relative()
             .size_full()
@@ -1203,6 +1314,16 @@ impl Render for Settings {
             .on_key_down(cx.listener(
                 |s, e: &KeyDownEvent, w, cx| match e.keystroke.key.as_str() {
                     "escape" if s.review.is_some() || s.error.is_some() => s.dismiss(cx),
+                    "escape" if s.keys.confirming() => s.keys.confirm(false, w, cx),
+                    "escape" if s.licenses.is_some() => {
+                        w.focus(&s.focus, cx);
+                        s.select_page("set_about", w, cx);
+                    }
+                    "escape" if s.number.is_some() => {
+                        s.number = None;
+                        w.focus(&s.focus, cx);
+                        cx.notify();
+                    }
                     "escape" => w.remove_window(),
                     _ => {}
                 },
@@ -1226,18 +1347,33 @@ impl Render for Settings {
                     )
                     .child(
                         div()
-                            .id("general")
+                            .id(self.page)
                             .flex_1()
+                            .min_h_0()
                             .bg(p.color("muted"))
-                            .overflow_y_scroll()
-                            .child(if self.files {
-                                self.files(cx)
+                            .when(self.page != "set_keymap" && self.licenses.is_none(), |d| {
+                                d.overflow_y_scroll()
+                            })
+                            .child(if first.is_none() {
+                                div()
+                                    .p(px(24.))
+                                    .text_color(p.color("muted_foreground"))
+                                    .child(
+                                        tr(cx, "set_no_results")
+                                            .replace("{q}", self.search.read(cx).value().trim()),
+                                    )
                             } else {
-                                self.general(w, cx)
+                                match self.page {
+                                    "set_editor" | "set_files" => self.controls(cx),
+                                    "set_keymap" => self.keys.render(cx),
+                                    "set_about" => self.about(w, cx),
+                                    _ => self.general(w, cx),
+                                }
                             }),
                     ),
             )
             .when(modal, |d| d.child(self.dialog(w, cx)))
+            .children(self.keys.dialog(cx))
     }
 }
 

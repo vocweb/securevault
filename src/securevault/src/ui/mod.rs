@@ -1,3 +1,4 @@
+mod help;
 mod icons;
 mod settings;
 mod workspace;
@@ -8,6 +9,7 @@ use std::{collections::HashMap, path::PathBuf, sync::LazyLock};
 pub use workspace::Workspace;
 
 struct Preferences {
+    editor: securevault::settings::EditorSettings,
     autosave: bool,
     appearance: Appearance,
     file: Option<PathBuf>,
@@ -38,7 +40,7 @@ fn system_medium(cx: &App) -> FontWeight {
     FontWeight::MEDIUM
 }
 
-fn config_file() -> Option<PathBuf> {
+pub(crate) fn config_file() -> Option<PathBuf> {
     let root = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
@@ -69,6 +71,18 @@ pub fn init_preferences(cx: &mut App) {
     let dark = dark(cx.window_appearance());
     appearance.palette(dark).apply(cx);
     cx.set_global(Preferences {
+        editor: securevault::settings::SettingsStore::default()
+            .resolve(
+                config_file()
+                    .map(|p| p.with_file_name("settings.json"))
+                    .as_deref(),
+                None,
+                std::path::Path::new(""),
+                "",
+                None,
+            )
+            .expect("no project configuration")
+            .editor,
         autosave: config_file()
             .and_then(|f| {
                 securevault::local::Workspace::with_preferences(&f.with_file_name("autosave.json"))
@@ -83,82 +97,99 @@ pub fn init_preferences(cx: &mut App) {
         opening: false,
     });
     cx.on_action(|_: &OpenSettings, cx| settings::open(cx));
-    #[cfg(target_os = "macos")]
+    cx.on_action(|_: &OpenKeymap, cx| settings::open_keymap(cx));
+    cx.on_action(|_: &About, cx| settings::open_about(cx));
+    cx.on_action(|_: &ImportTheme, cx| settings::import_theme(cx));
+    help::init(cx);
     bind_keys(cx);
     menus(cx);
 }
 
-#[cfg(target_os = "macos")]
 fn bind_keys(cx: &mut App) {
     use gpui_kit::base::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 
     // 設定の入力欄に影響しないよう、追加の編集キーはエディタだけで有効にする。
     // Chỉ bật phím sửa văn bản bổ sung trong trình soạn thảo để không ảnh hưởng ô nhập ở Cài đặt.
     let editor = Some("Input && mode == editor");
-    cx.bind_keys([
-        KeyBinding::new("f6", workspace::FocusBanner, None),
-        KeyBinding::new("cmd-s", workspace::Save, None),
-        KeyBinding::new("cmd-shift-s", workspace::SaveAs, None),
-        KeyBinding::new("alt-cmd-s", workspace::SaveAll, None),
-        KeyBinding::new("cmd-shift-w", workspace::CloseWindow, None),
-        KeyBinding::new("cmd-q", workspace::Quit, None),
-        KeyBinding::new("cmd-k n", workspace::ReopenWithEncoding, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-b", ToggleSidebar, None),
-        KeyBinding::new("cmd-shift-v", PreviewMarkdown, None),
-        KeyBinding::new("cmd-n", NewFile, None),
-        KeyBinding::new("cmd-o", OpenPath, None),
-        KeyBinding::new("cmd-w", CloseTab, None),
-        KeyBinding::new("alt-cmd-right", NextTab, None),
-        KeyBinding::new("alt-cmd-left", PreviousTab, None),
-        KeyBinding::new("cmd-f", OpenFind, Some("Input")),
-        KeyBinding::new("alt-cmd-f", OpenReplace, None),
-        KeyBinding::new("alt-cmd-l", OpenFindInSelection, None),
-        KeyBinding::new("cmd-e", UseSelectionForFind, editor),
-        KeyBinding::new("cmd-g", FindNext, None),
-        KeyBinding::new("shift-cmd-g", FindPrevious, None),
-        KeyBinding::new("alt-cmd-c", ToggleFindCase, None),
-        KeyBinding::new("alt-cmd-w", ToggleFindWord, None),
-        KeyBinding::new("alt-cmd-x", ToggleFindRegex, None),
-        KeyBinding::new("alt-enter", SelectFindMatches, Some("BufferSearchBar")),
-        KeyBinding::new("ctrl-enter", FindNewline, Some("BufferSearchBar")),
-        KeyBinding::new("ctrl-d", input::Delete, editor),
-        KeyBinding::new("ctrl-w", input::DeleteToPreviousWordStart, editor),
-        KeyBinding::new("ctrl-p", input::MoveUp, editor),
-        KeyBinding::new("ctrl-n", input::MoveDown, editor),
-        KeyBinding::new("cmd-home", input::MoveToStart, editor),
-        KeyBinding::new("cmd-end", input::MoveToEnd, editor),
-        KeyBinding::new("ctrl-shift-p", SelectUp, editor),
-        KeyBinding::new("ctrl-shift-n", SelectDown, editor),
-        KeyBinding::new("ctrl-shift-b", SelectLeft, editor),
-        KeyBinding::new("ctrl-shift-f", SelectRight, editor),
-        KeyBinding::new("cmd-ctrl-p", input::AddCursorAbove, editor),
-        KeyBinding::new("cmd-ctrl-n", input::AddCursorBelow, editor),
-        KeyBinding::new("cmd-l", SelectLine, editor),
-        KeyBinding::new("cmd-d", NextOccurrence, editor),
-        KeyBinding::new("ctrl-cmd-d", PreviousOccurrence, editor),
-        KeyBinding::new("cmd-shift-k", DeleteLines, editor),
-        KeyBinding::new("alt-up", MoveLinesUp, editor),
-        KeyBinding::new("alt-down", MoveLinesDown, editor),
-        KeyBinding::new("alt-shift-up", DuplicateLinesUp, editor),
-        KeyBinding::new("alt-shift-down", DuplicateLinesDown, editor),
-        KeyBinding::new("cmd-/", ToggleComment, editor),
-        KeyBinding::new("cmd-k z", ToggleWrap, editor),
-        KeyBinding::new("cmd-=", ZoomIn, editor),
-        KeyBinding::new("cmd--", ZoomOut, editor),
-        KeyBinding::new("cmd-0", ResetZoom, editor),
-    ]);
+    use securevault::workspace::navigation::Action as Id;
+    let os = cx.platform_info().os;
+    let mut bindings: Vec<(Id, Box<dyn gpui_kit::Action>, Option<&'static str>)> = Vec::new();
+    macro_rules! bind {
+        ($context:expr; $($name:ident => $action:path),+ $(,)?) => {
+            $(bindings.push((Id::$name, Box::new($action), $context));)+
+        };
+    }
+    // Input の標準 Replace よりプロジェクト検索を優先する。
+    // Ưu tiên tìm trong dự án hơn lệnh Replace mặc định của Input.
+    bind!(Some("Workspace || Input"); ProjectSearch=>ProjectSearch);
+    bind!(Some("ProjectSearch"); ToggleIncludeIgnored=>workspace::ToggleIncludeIgnored);
+    bind!(Some("ProjectReplace"); ReplaceNext=>workspace::ReplaceNext, ReplaceAll=>workspace::ReplaceAll);
+    use workspace::files::*;
+    bind!(Some("ProjectPanel"); NewDirectory=>NewDirectory, Rename=>Rename, Trash=>Trash, Delete=>Delete,
+        CutEntry=>CutEntry, CopyEntry=>CopyEntry, PasteEntry=>PasteEntry, Duplicate=>Duplicate,
+        MoveTo=>MoveTo, ImportFiles=>ImportFiles, ImportFolder=>ImportFolder, RevealInFileManager=>RevealInFileManager);
+    bind!(None;
+        About=>About, ImportTheme=>ImportTheme, AddFolderToProject=>OpenFolder,
+        Help=>Help,
+        OpenKeymap=>OpenKeymap, ToggleWhitespace=>ToggleWhitespace,
+        SystemMode=>SystemMode, LightMode=>LightMode, DarkMode=>DarkMode,
+        ReloadFromDisk=>workspace::ReloadFromDisk, OverwriteOnDisk=>workspace::OverwriteOnDisk,
+        Recreate=>workspace::Recreate,
+        QuickOpen=>workspace::QuickOpen, CommandPalette=>workspace::CommandPalette,
+        FocusBanner=>workspace::FocusBanner, Save=>workspace::Save, SaveAs=>workspace::SaveAs,
+        SaveAll=>workspace::SaveAll, CloseWindow=>workspace::CloseWindow, Quit=>workspace::Quit,
+        ReopenWithEncoding=>workspace::ReopenWithEncoding, OpenSettings=>OpenSettings,
+        ToggleSidebar=>ToggleSidebar, PreviewMarkdown=>PreviewMarkdown, NewFile=>NewFile,
+        OpenPath=>OpenPath, OpenFolder=>OpenFolder, CloseTab=>CloseTab, NextTab=>NextTab,
+        PreviousTab=>PreviousTab, OpenReplace=>OpenReplace, OpenFindInSelection=>OpenFindInSelection,
+        FindNext=>FindNext, FindPrevious=>FindPrevious, ToggleFindCase=>ToggleFindCase,
+        ToggleFindWord=>ToggleFindWord, ToggleFindRegex=>ToggleFindRegex);
+    bind!(Some("Input"); OpenFind=>OpenFind);
+    bind!(Some("BufferSearchBar"); SelectFindMatches=>SelectFindMatches, FindNewline=>FindNewline);
+    bind!(editor;
+        Fold=>workspace::Fold, UnfoldLines=>workspace::UnfoldLines,
+        Undo=>input::Undo, Redo=>input::Redo, Copy=>input::Copy, Cut=>input::Cut,
+        Paste=>input::Paste, SelectAll=>input::SelectAll,
+        GoToLine=>workspace::GoToLine, GoBack=>workspace::GoBack, GoForward=>workspace::GoForward,
+        SplitRight=>SplitRight, SplitDown=>SplitDown, UseSelectionForFind=>UseSelectionForFind,
+        AddCursorAbove=>input::AddCursorAbove, AddCursorBelow=>input::AddCursorBelow,
+        SelectLine=>SelectLine, NextOccurrence=>NextOccurrence, PreviousOccurrence=>PreviousOccurrence,
+        DeleteLines=>DeleteLines, MoveLinesUp=>MoveLinesUp, MoveLinesDown=>MoveLinesDown,
+        DuplicateLinesUp=>DuplicateLinesUp, DuplicateLinesDown=>DuplicateLinesDown,
+        ToggleComment=>ToggleComment, ToggleWrap=>ToggleWrap, ZoomIn=>ZoomIn,
+        ZoomOut=>ZoomOut, ResetZoom=>ResetZoom);
+    if os == OperatingSystem::Mac {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-d", input::Delete, editor),
+            KeyBinding::new("ctrl-w", input::DeleteToPreviousWordStart, editor),
+            KeyBinding::new("ctrl-p", input::MoveUp, editor),
+            KeyBinding::new("ctrl-n", input::MoveDown, editor),
+            KeyBinding::new("cmd-home", input::MoveToStart, editor),
+            KeyBinding::new("cmd-end", input::MoveToEnd, editor),
+            KeyBinding::new("ctrl-shift-p", SelectUp, editor),
+            KeyBinding::new("ctrl-shift-n", SelectDown, editor),
+            KeyBinding::new("ctrl-shift-b", SelectLeft, editor),
+            KeyBinding::new("ctrl-shift-f", SelectRight, editor),
+        ]);
+    }
+    settings::install_keymap(bindings, cx);
 }
 
 actions!(
     secure_vault,
     [
         OpenSettings,
+        About,
+        ImportTheme,
+        Help,
+        HelpKeys,
+        OpenKeymap,
         ToggleSidebar,
         SplitRight,
         SplitDown,
         PreviewMarkdown,
         NewFile,
+        ProjectSearch,
         OpenPath,
         OpenFolder,
         CloseTab,
@@ -229,18 +260,24 @@ fn menus(cx: &App) {
             ),
             MenuItem::separator(),
             MenuItem::action(tr(cx, "mi_find"), OpenFind),
+            MenuItem::action(tr(cx, "mi_project_search"), ProjectSearch),
             MenuItem::action(tr(cx, "mi_replace"), OpenReplace),
             MenuItem::action(tr(cx, "se_next"), FindNext),
             MenuItem::action(tr(cx, "se_previous"), FindPrevious),
             MenuItem::action(tr(cx, "se_use_selection"), UseSelectionForFind),
             MenuItem::action(tr(cx, "se_selection"), OpenFindInSelection),
+            MenuItem::action(tr(cx, "mi_goto"), workspace::GoToLine),
         ]),
         Menu::new(tr(cx, "m_view")).items([
+            MenuItem::action(tr(cx, "mi_palette"), workspace::CommandPalette),
+            MenuItem::action(tr(cx, "mi_quickopen"), workspace::QuickOpen),
             MenuItem::action(tr(cx, "mi_sidebar"), ToggleSidebar),
             MenuItem::action(tr(cx, "m_whitespace"), ToggleWhitespace),
             MenuItem::action(tr(cx, "mi_mdpreview"), PreviewMarkdown),
             MenuItem::action(tr(cx, "mi_splitr"), SplitRight),
             MenuItem::action(tr(cx, "mi_splitd"), SplitDown),
+            MenuItem::action(tr(cx, "mi_go_back"), workspace::GoBack),
+            MenuItem::action(tr(cx, "mi_go_forward"), workspace::GoForward),
             MenuItem::separator(),
             MenuItem::action(tr(cx, "mi_zoomin"), ZoomIn),
             MenuItem::action(tr(cx, "mi_zoomout"), ZoomOut),
@@ -250,6 +287,12 @@ fn menus(cx: &App) {
                 MenuItem::action(tr(cx, "ap_light"), LightMode),
                 MenuItem::action(tr(cx, "ap_dark"), DarkMode),
             ])),
+        ]),
+        Menu::new(tr(cx, "help_r1")).items([
+            MenuItem::action(tr(cx, "help_tip"), Help),
+            MenuItem::action(tr(cx, "hp_keys_menu"), HelpKeys),
+            MenuItem::separator(),
+            MenuItem::action(tr(cx, "set_about"), About),
         ]),
     ]);
 }
@@ -281,6 +324,17 @@ pub fn window_options(w: f32, h: f32, cx: &App) -> WindowOptions {
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     }
+}
+
+pub fn workspace_options(cx: &App) -> WindowOptions {
+    let mut options = window_options(1280., 800., cx);
+    if let Some(bar) = &mut options.titlebar {
+        bar.title = Some(tr(cx, "app_name").into());
+        bar.appears_transparent = true;
+    }
+    options.app_owns_titlebar_drag = true;
+    options.window_decorations = Some(WindowDecorations::Client);
+    options
 }
 
 fn prefs(cx: &App) -> &Preferences {

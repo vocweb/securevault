@@ -89,6 +89,15 @@ pub fn read_stable(
             && same_version(&before, &file.metadata()?)?
             && same_version(&before, &path.metadata()?)?
         {
+            #[cfg(windows)]
+            {
+                use crate::editor::handle_id;
+                // 同じサイズと更新日時でも、パスが別のファイルに差し替わることがある。
+                // Đường dẫn có thể trỏ sang tệp khác dù kích thước và thời gian sửa trùng nhau.
+                if handle_id(&file)? != handle_id(&File::open(path)?)? {
+                    continue;
+                }
+            }
             return Ok((bytes, FileId::from_metadata(&before)));
         }
     }
@@ -99,11 +108,23 @@ pub fn read_stable(
 pub struct Target {
     pub(super) path: PathBuf,
     pub(super) real: PathBuf,
+    #[cfg(unix)]
+    pub(super) parent_id: FileId,
     pub(super) bytes: Option<Arc<Vec<u8>>>,
     pub(super) id: FileId,
 }
 
 impl Target {
+    pub(super) fn same_location(&self, other: &Self) -> bool {
+        // 置換でファイルの識別子は変わるが、同名の別ディレクトリは保存先ではない。
+        // Thay tệp làm đổi định danh tệp, nhưng thư mục khác cùng tên không phải đích đã chọn.
+        #[cfg(unix)]
+        if self.parent_id != other.parent_id {
+            return false;
+        }
+        self.real == other.real
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -127,6 +148,8 @@ impl Target {
         }
         Ok(Self {
             path: path.to_owned(),
+            #[cfg(unix)]
+            parent_id: FileId::from_metadata(&real.parent().unwrap().metadata()?),
             real,
             bytes: Some(Arc::new(bytes)),
             id,
@@ -149,6 +172,8 @@ impl Target {
                 };
                 Ok(Self {
                     path: path.to_owned(),
+                    #[cfg(unix)]
+                    parent_id: FileId::from_metadata(&parent.metadata()?),
                     real: parent.canonicalize()?.join(name),
                     bytes: None,
                     id: FileId::default(),
@@ -190,6 +215,10 @@ impl Target {
             .ok_or(Error::Io(ErrorKind::InvalidInput))?;
         #[cfg(unix)]
         let directory = File::open(parent)?;
+        #[cfg(unix)]
+        if FileId::from_metadata(&directory.metadata()?) != self.parent_id {
+            return Err(Error::Cancelled);
+        }
         let (mut temp, mut file) = Temp::create(parent)?;
         checkpoint(Stage::BeforeWrite)?;
         let (first, last) = bytes.split_at(bytes.len() / 2);

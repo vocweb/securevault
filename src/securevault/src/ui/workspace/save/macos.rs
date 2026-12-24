@@ -1,16 +1,94 @@
 use super::*;
 use block2::RcBlock;
-use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
-use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSButtonCell, NSModalResponseOK, NSSavePanel, NSView, NSWindow,
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
 };
-use objc2_foundation::{NSString, NSURL};
+use objc2_app_kit::{NSModalResponseOK, NSOpenSavePanelDelegate, NSSavePanel, NSView, NSWindow};
+use objc2_foundation::{NSString, NSURL, NSURLVolumeNameKey};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{
-    cell::Cell,
-    rc::Rc,
-    task::{Poll, Waker},
-};
+use std::os::unix::fs::MetadataExt;
+
+pub(super) fn volume_name(path: &Path) -> Option<String> {
+    // リンク先に書き込み、新規ファイルでは親ディレクトリだけが存在する。
+    // Ghi vào đích của liên kết, còn với tệp mới thì chỉ thư mục cha tồn tại.
+    let resolved = path.canonicalize().ok();
+    let parent = resolved.as_deref().unwrap_or(path).parent()?;
+    let url = NSURL::from_directory_path(parent)?;
+    let mut value = None;
+    // このキーの値は NSString で、出力先は保持されたオブジェクトを受け取る。
+    // Khoá này trả về NSString, biến đầu ra giữ tham chiếu đến đối tượng.
+    unsafe { url.getResourceValue_forKey_error(&mut value, NSURLVolumeNameKey) }.ok()?;
+    Some(value?.downcast::<NSString>().ok()?.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Version {
+    pub(super) parent: FileId,
+    pub(super) file: Option<FileVersion>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct FileVersion {
+    file: FileId,
+    changed: (i64, i64),
+    entry: FileId,
+}
+
+impl Version {
+    pub(super) fn read(path: &Path) -> Option<Self> {
+        let parent = FileId::from_metadata(&path.parent()?.metadata().ok()?);
+        let file = match path.symlink_metadata() {
+            Ok(entry) => {
+                let meta = path.metadata().ok()?;
+                let entry = FileId::from_metadata(&entry);
+                Some(FileVersion {
+                    entry,
+                    file: FileId::from_metadata(&meta),
+                    changed: (meta.ctime(), meta.ctime_nsec()),
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        Some(Self { parent, file })
+    }
+}
+
+type Snapshot = Cell<Option<(PathBuf, Version)>>;
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Snapshot]
+    struct SaveDelegate;
+
+    unsafe impl NSObjectProtocol for SaveDelegate {}
+    unsafe impl NSOpenSavePanelDelegate for SaveDelegate {
+        // 置換確認の直前に記録し、パネルを開く前後の変更を区別する。
+        // Ghi nhận ngay trước khi hỏi Replace để không hỏi lại nếu đích đổi trước khi chọn.
+        #[unsafe(method_id(panel:userEnteredFilename:confirmed:))]
+        unsafe fn panel_user_entered_filename_confirmed(
+            &self,
+            sender: &AnyObject,
+            filename: &NSString,
+            confirmed: bool,
+        ) -> Option<Retained<NSString>> {
+            if confirmed {
+                let version = sender
+                    .downcast_ref::<NSSavePanel>()
+                    .and_then(|panel| panel.directoryURL())
+                    .and_then(|url| url.to_file_path())
+                    .and_then(|dir| {
+                        let version = Version::read(&dir.join(filename.to_string()))?;
+                        Some((dir.canonicalize().ok()?, version))
+                    });
+                self.ivars().set(version);
+            }
+            Some(filename.into())
+        }
+    }
+);
 
 fn parent(w: &Window) -> Option<Retained<NSWindow>> {
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).ok()?.as_raw() else {
@@ -21,120 +99,25 @@ fn parent(w: &Window) -> Option<Retained<NSWindow>> {
     unsafe { handle.ns_view.cast::<NSView>().as_ref().window() }
 }
 
-fn completion<T: 'static>() -> (impl Fn(T) + 'static, impl Future<Output = T> + 'static) {
-    let value = Rc::new(Cell::new(None));
-    let waker = Rc::new(Cell::new(None::<Waker>));
-    let (result, waiting) = (value.clone(), waker.clone());
-    (
-        move |v| {
-            value.set(Some(v));
-            if let Some(w) = waker.take() {
-                w.wake();
-            }
-        },
-        std::future::poll_fn(move |cx| {
-            if let Some(v) = result.take() {
-                Poll::Ready(v)
-            } else {
-                waiting.set(Some(cx.waker().clone()));
-                Poll::Pending
-            }
-        }),
-    )
-}
-
-pub(super) fn alert(
-    w: &Window,
-    cx: &App,
-    level: PromptLevel,
-    title: &str,
-    detail: &str,
-    keys: &[&str],
-) -> Option<impl Future<Output = Option<usize>> + use<>> {
-    let alert = NSAlert::new(MainThreadMarker::new()?);
-    let parent = parent(w)?;
-    alert.setAlertStyle(match level {
-        PromptLevel::Info => NSAlertStyle::Informational,
-        PromptLevel::Warning => NSAlertStyle::Warning,
-        PromptLevel::Critical => NSAlertStyle::Critical,
-    });
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(detail));
-    let mut order: Vec<_> = (0..keys.len()).collect();
-    if keys.len() == 3 && keys[0] == "cancel" {
-        order.rotate_left(1);
-    }
-    let mut escape = None;
-    for i in order {
-        let key = keys[i];
-        let button = alert.addButtonWithTitle(&NSString::from_str(tr(cx, key)));
-        button.setTag(i as isize);
-        button.setHasDestructiveAction(matches!(
-            key,
-            "p04_btn_discard" | "p04_btn_discard_all" | "p04_overwrite" | "p04_reload"
-        ));
-        let shortcut = if i == 0 {
-            "\r"
-        } else if key == "cancel" {
-            "\u{1b}"
-        } else {
-            ""
-        };
-        button.setKeyEquivalent(&NSString::from_str(shortcut));
-        if i == 0 {
-            let cell = button.cell()?.downcast::<NSButtonCell>().ok()?;
-            alert.window().setDefaultButtonCell(Some(&cell));
-            alert.window().setInitialFirstResponder(Some(&button));
-        }
-        if i == 0 && matches!(key, "cancel" | "p04_btn_ok") {
-            escape = Some(button);
-        }
-    }
-    let (send, wait) = completion();
-    // AppKit はボタンに一つのキーしか割り当てられないため、このシートの Escape だけを補う。
-    // AppKit chỉ gán một phím cho mỗi nút nên chỉ xử lý thêm Escape trong sheet này.
-    let monitor = if let Some(button) = escape {
-        use objc2_app_kit::{NSEvent, NSEventMask};
-        let sheet = alert.window();
-        let handler = RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
-            // AppKit が渡した有効なイベントをそのまま返すか、処理済みなら null を返す。
-            // Trả lại chính sự kiện hợp lệ từ AppKit hoặc null nếu đã xử lý.
-            let key = unsafe { event.as_ref() };
-            if key.keyCode() == 53 && key.windowNumber() == sheet.windowNumber() {
-                unsafe { button.performClick(None) };
-                std::ptr::null_mut()
-            } else {
-                event.as_ptr()
-            }
-        });
-        unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
-        }
-    } else {
-        None
-    };
-    let done = RcBlock::new(move |answer: isize| {
-        if let Some(token) = &monitor {
-            unsafe { objc2_app_kit::NSEvent::removeMonitor(token) };
-        }
-        send(usize::try_from(answer).ok());
-    });
-    alert.beginSheetModalForWindow_completionHandler(&parent, Some(&done));
-    Some(wait)
-}
+type Selection = (PathBuf, Version);
 
 pub(super) fn save_panel(
     w: &Window,
     dir: &Path,
     name: &str,
     message: &str,
-) -> Option<impl Future<Output = Option<PathBuf>> + use<>> {
-    let _main = MainThreadMarker::new()?;
+) -> Option<impl Future<Output = Option<Selection>> + use<>> {
+    let main = MainThreadMarker::new()?;
     let parent = parent(w)?;
     // AppKit はパネルを作れない場合に nil を返すため、非 null のバインディングを使わない。
     // AppKit có thể trả nil nên không dùng hàm liên kết giả định luôn có panel.
     let panel: Option<Retained<NSSavePanel>> = unsafe { msg_send![class!(NSSavePanel), savePanel] };
     let panel = panel?;
+    let allocated = SaveDelegate::alloc(main).set_ivars(Cell::new(None));
+    let delegate: Retained<SaveDelegate> = unsafe { msg_send![super(allocated), init] };
+    // delegate は弱参照なので完了ブロックまで保持する。
+    // Panel chỉ giữ tham chiếu yếu, nên giữ delegate đến khi nhận kết quả.
+    unsafe { panel.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
     panel.setDirectoryURL(NSURL::from_directory_path(dir).as_deref());
     panel.setNameFieldStringValue(&NSString::from_str(name));
     panel.setMessage(Some(&NSString::from_str(message)));
@@ -149,47 +132,13 @@ pub(super) fn save_panel(
         } else {
             None
         };
-        send(path);
+        // AppKit が移動先を追跡しても、選択時の場所と一致しなければ保存しない。
+        // AppKit có thể đi theo thư mục đã chuyển, nên phải kiểm cả vị trí đã chọn.
+        send(path.and_then(|path| {
+            let (directory, version) = delegate.ivars().take()?;
+            (path.parent()?.canonicalize().ok()? == directory).then_some((path, version))
+        }));
     });
     panel.beginSheetModalForWindow_completionHandler(&parent, &done);
-    Some(wait)
-}
-
-pub(super) fn encoding(
-    w: &Window,
-    cx: &App,
-    current: Encoding,
-) -> Option<impl Future<Output = Option<Encoding>> + use<>> {
-    let main = MainThreadMarker::new()?;
-    let parent = parent(w)?;
-    let alert = NSAlert::new(main);
-    alert.setMessageText(&NSString::from_str(tr(cx, "mi_reopen_enc")));
-    let picker = objc2_app_kit::NSPopUpButton::new(main);
-    let catalog = Encoding::CATALOG;
-    for enc in catalog {
-        picker.addItemWithTitle(&NSString::from_str(enc.label()));
-    }
-    // BOM 付き UTF-8 の専用項目はないため、先頭項目ではなく UTF-8 を選ぶ。
-    // UTF-8 có BOM dùng chung mục UTF-8, không lấy mục đầu của danh sách.
-    let selected = if current == Encoding::Utf8Bom {
-        Encoding::Utf8
-    } else {
-        current
-    };
-    picker.selectItemAtIndex(catalog.iter().position(|e| e.label() == selected.label())? as isize);
-    picker.sizeToFit();
-    alert.setAccessoryView(Some(&picker));
-    alert
-        .addButtonWithTitle(&NSString::from_str(tr(cx, "p04_reopen")))
-        .setTag(1);
-    let cancel = alert.addButtonWithTitle(&NSString::from_str(tr(cx, "cancel")));
-    cancel.setTag(0);
-    cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-    let (send, wait) = completion();
-    let done = RcBlock::new(move |answer: isize| {
-        let choice = catalog.get(picker.indexOfSelectedItem() as usize).copied();
-        send(if answer == 1 { choice } else { None });
-    });
-    alert.beginSheetModalForWindow_completionHandler(&parent, Some(&done));
     Some(wait)
 }

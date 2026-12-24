@@ -2,7 +2,7 @@ use super::{Error, Newline};
 use ec4rs::{ConfigFile, Properties, PropertiesSource};
 use std::{io::ErrorKind, path::Path, sync::Arc};
 
-fn properties(path: &Path, root: Option<&Path>) -> Result<Properties, Error> {
+pub(crate) fn properties(path: &Path, root: Option<&Path>) -> Result<Properties, Error> {
     let mut props = Properties::default();
     let Some(root) = root.filter(|r| path.starts_with(r)) else {
         return Ok(props);
@@ -30,25 +30,46 @@ fn properties(path: &Path, root: Option<&Path>) -> Result<Properties, Error> {
     Ok(props)
 }
 
+impl super::Workspace {
+    pub fn new_with_format(&mut self, settings: &crate::settings::EditorSettings) -> super::Pane {
+        let mut doc = super::Document::new(None, Arc::from(""), settings.new_encoding);
+        doc.newline = settings.new_ending;
+        doc.saved_newline = doc.newline;
+        self.attach(doc)
+    }
+}
+
+impl super::Target {
+    pub(crate) fn settings_bytes(&self) -> Result<Option<&[u8]>, Error> {
+        if self.real
+            != self
+                .path
+                .parent()
+                .unwrap()
+                .canonicalize()?
+                .join(self.path.file_name().unwrap())
+        {
+            return Err(Error::Occupied);
+        }
+        Ok(self.bytes.as_deref().map(Vec::as_slice))
+    }
+
+    pub(crate) fn save_settings(self, bytes: Vec<u8>) -> Result<(), Error> {
+        self.publish(bytes.into(), |_| Ok(())).map(drop)
+    }
+}
+
 pub(super) fn apply(
     path: &Path,
     root: Option<&Path>,
+    user: Option<&Path>,
     text: &mut Arc<str>,
     newline: &mut Newline,
 ) -> Result<(), Error> {
-    let props = properties(path, root)?;
-    let value = |key| props.get_raw_for_key(key).filter_unset().into_str();
-    let md = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("markdown"));
-    let trim = value("trim_trailing_whitespace").parse().unwrap_or(!md);
-    let final_lf = value("insert_final_newline").parse().unwrap_or(true);
-    *newline = match value("end_of_line") {
-        "lf" => Newline::Lf,
-        "crlf" => Newline::CrLf,
-        _ => *newline,
-    };
+    let editor = crate::settings::EditorSettings::for_save(path, root, user)?;
+    let trim = editor.trim;
+    let final_lf = editor.final_newline;
+    *newline = editor.newline.unwrap_or(*newline);
     let eol = if *newline == Newline::CrLf {
         "\r\n"
     } else {
@@ -94,12 +115,12 @@ pub(super) fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::local::{Request, Workspace};
     use std::fs;
     #[test]
     fn save_uses_nearest_rules_and_never_cleans_a_later_revision() {
         let root = std::env::temp_dir().join(format!("sv-save-policy-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
         let sub = root.join("notes");
         fs::create_dir_all(&sub).unwrap();
         let path = sub.join("a.md");
@@ -119,7 +140,7 @@ mod tests {
         file.edit("a  \nb\t");
         let job = ws.prepare_save(&file, Request::Save).unwrap();
         file.edit("later  ");
-        job.run_for_editor(Some(&root)).unwrap();
+        job.run_for_editor(Some(&root), None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"a\r\nb");
         assert_eq!(&*file.text(), "later  ");
         assert!(file.dirty());
@@ -130,7 +151,7 @@ mod tests {
         .unwrap();
         ws.prepare_save(&file, Request::Save)
             .unwrap()
-            .run_for_editor(Some(&root))
+            .run_for_editor(Some(&root), None)
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"later  ");
         assert!(!file.dirty());

@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::HashSet;
-use transaction::{ask, reason, save};
+use transaction::{reason, save};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::ui::workspace) enum Closing {
@@ -16,15 +16,38 @@ struct Item {
     name: String,
     disk: Disk,
     named: bool,
+    row: DocumentRow,
 }
+use securevault::appearance::app_dialog::DocumentRow;
+
+impl Item {
+    fn failed(&self, key: &str, cx: &App) -> DocumentRow {
+        let mut row = self.row.clone();
+        let color = if matches!(key, "ad_r_cancelled" | "ad_r_not_tried") {
+            "muted_foreground"
+        } else {
+            "danger"
+        };
+        row.reason = Some((tr(cx, key).into(), palette(cx).color(color)));
+        row
+    }
+}
+
 impl Workspace {
+    fn close_blocked(&self) -> bool {
+        self.modal_open()
+            || self.batch
+            || self.files.busy
+            || self.docs.iter().any(|d| d.alert.pending)
+    }
+
     pub(in crate::ui::workspace) fn close_request(
         &mut self,
         closing: Closing,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.batch || self.docs.iter().any(|d| d.alert.pending) {
+        if self.close_blocked() {
             return;
         }
         self.batch = true;
@@ -43,7 +66,7 @@ impl Workspace {
             for owner in owners.iter().skip(1) {
                 if !owner
                     .update(cx, |s, _| {
-                        if s.batch {
+                        if s.close_blocked() {
                             return false;
                         }
                         s.batch = true;
@@ -59,8 +82,9 @@ impl Workspace {
                 let _ = process(&held, closing, cx).await;
             }
             for owner in held {
-                let _ = owner.update(cx, |s, cx| {
+                let _ = owner.update_in(cx, |s, w, cx| {
                     s.batch = false;
+                    s.show_next_notice(w, cx);
                     cx.notify();
                 });
             }
@@ -86,6 +110,21 @@ impl Workspace {
                     generation: d.editor.read(cx).generation(),
                     name: self.display_name(tab.doc, cx),
                     disk: d.binding.file.disk(),
+                    row: DocumentRow {
+                        name: d.name(cx).into(),
+                        icon: icons::bytes(d.kind),
+                        color: palette(cx).color(d.token),
+                        reason: None,
+                        directory: d
+                            .path
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .map(|dir| {
+                                format!("{}{sep}", dir.display(), sep = std::path::MAIN_SEPARATOR)
+                            })
+                            .unwrap_or_default()
+                            .into(),
+                    },
                     named: d.path.is_some(),
                 });
             }
@@ -118,7 +157,7 @@ async fn process(
     let discard = if items.is_empty() || closing == Closing::SaveAll {
         false
     } else {
-        let (title, detail, buttons) = cx
+        let prompt = cx
             .update(|_, cx| {
                 if single {
                     let first = &items[0];
@@ -128,19 +167,23 @@ async fn process(
                         _ => "p04_dlg_close_m",
                     };
                     let label = |key| tr(cx, key).replace("{fileName}", &first.name);
-                    (
-                        label("p04_dlg_close_t"),
-                        label(detail),
-                        [
-                            "cancel",
-                            if save_as { "save_as" } else { "p04_btn_save" },
-                            "p04_btn_discard",
-                        ],
-                    )
+                    Prompt {
+                        title: label("p04_dlg_close_t"),
+                        message: label(detail),
+                        kind: Kind::Warning,
+                        body: Body::None,
+                        buttons: if save_as {
+                            &["p04_btn_discard", "save_as", "cancel"]
+                        } else {
+                            &["p04_btn_discard", "p04_btn_save", "cancel"]
+                        },
+                        first: 2,
+                    }
                 } else {
-                    (
-                        tr(cx, "p04_dlg_many_t").replace("{count}", &items.len().to_string()),
-                        tr(
+                    Prompt {
+                        title: tr(cx, "p04_dlg_many_t")
+                            .replace("{count}", &items.len().to_string()),
+                        message: tr(
                             cx,
                             if closing == Closing::Quit {
                                 "p04_dlg_many_m_quit"
@@ -148,77 +191,71 @@ async fn process(
                                 "p04_dlg_many_m_window"
                             },
                         )
-                        .to_owned(),
-                        ["cancel", "p04_btn_save_all", "p04_btn_discard_all"],
-                    )
+                        .into(),
+                        kind: Kind::Warning,
+                        body: Body::Documents(items.iter().map(|i| i.row.clone()).collect()),
+                        buttons: &["p04_btn_discard_all", "p04_btn_save_all", "cancel"],
+                        first: 2,
+                    }
                 }
             })
             .ok()?;
-        match ask(cx, title, detail, &buttons).await? {
+        match prompt.ask(&owners[0], cx).await?.0 {
+            0 => true,
             1 => false,
-            2 => true,
             _ => return None,
         }
     };
     if !discard {
         let mut failed = Vec::new();
-        for item in &items {
+        for (index, item) in items.iter().enumerate() {
             let op = if save_as {
                 Operation::As
             } else {
                 Operation::Save
             };
-            let result = save(&item.owner, item.id, op, !single, cx).await;
-            if single && result.is_err() {
-                return None;
+            if let Err(error) = save(&item.owner, item.id, op, !single, cx).await {
+                if single {
+                    return None;
+                }
+                failed.push((item, reason(&error)));
+                failed.extend(
+                    items[index + 1..]
+                        .iter()
+                        .map(|item| (item, "ad_r_not_tried")),
+                );
+                break;
             }
-            let cancelled = matches!(result, Err(Error::Cancelled));
             let still_dirty = item
                 .owner
                 .update(cx, |s, cx| {
                     s.index(item.id).is_some_and(|i| s.docs[i].needs_save(cx))
                 })
                 .ok()?;
-            if result.is_err() || still_dirty {
-                failed.push((
-                    item,
-                    result
-                        .as_ref()
-                        .err()
-                        .map(reason)
-                        .unwrap_or("p04_reason_unver"),
-                ));
-            }
-            if cancelled {
-                break;
+            if still_dirty {
+                failed.push((item, "ad_r_unver"));
             }
         }
         if let Some((first, _)) = failed.first() {
-            let (title, detail) = cx
-                .update(|_, cx| {
-                    let list = failed
-                        .iter()
-                        .map(|(item, key)| tr(cx, key).replace("{fileName}", &item.name))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    (
-                        tr(cx, "p04_dlg_report_t").to_owned(),
-                        tr(cx, "p04_dlg_report_m").replace("{list}", &list),
+            let prompt = cx
+                .update(|_, cx| Prompt {
+                    body: Body::Documents(
+                        failed
+                            .iter()
+                            .map(|(item, key)| item.failed(key, cx))
+                            .collect(),
+                    ),
+                    ..Prompt::ok(
+                        tr(cx, "p04_dlg_report_t").into(),
+                        tr(cx, "ad_report_m").into(),
+                        Kind::Error,
                     )
                 })
                 .ok()?;
-            ask(cx, title, detail, &["p04_btn_ok"]).await;
-            let _ = first.owner.update_in(cx, |s, w, cx| {
-                if let Some(i) = s.index(first.id) {
-                    w.activate_window();
-                    if let Some((&p, j)) = s.panes.iter().find_map(|(p, pane)| {
-                        pane.tabs.iter().position(|t| t.doc == i).map(|j| (p, j))
-                    }) {
-                        s.focused = p;
-                        s.panes.get_mut(&p).unwrap().select(j);
-                        s.focus_tab(w, cx);
-                    }
-                }
+            prompt.ask(&owners[0], cx).await?;
+            let _ = first.owner.update_in(cx, |s, w, _| {
+                w.activate_window();
+                s.deferred_focus = Some(first.id);
             });
             return None;
         }
@@ -295,28 +332,21 @@ async fn process(
                         })
                     })
                     .collect::<Vec<_>>();
-                if let Err((failed, error)) = local::Workspace::discard_all(&mut batch) {
-                    let mut report = false;
-                    for (index, ((owner, i), (store, _))) in
-                        targets.into_iter().zip(batch).enumerate()
-                    {
+                if let Err((failed, _)) = local::Workspace::discard_all(&mut batch) {
+                    for ((owner, i), (store, _)) in targets.into_iter().zip(batch) {
                         owner.update(cx, |s, _| {
                             let binding = &mut s.docs[i].binding;
                             binding.store = store;
-                            if index == failed && matches!(error, Error::Io(_)) {
-                                report = !binding.draft_failed;
-                                binding.draft_failed = true;
-                            }
                         });
                     }
-                    if !report {
-                        return None;
-                    }
                     return Some(Err((
-                        tr(cx, "p04_draft_failed").replace("{fileName}", &items[failed].name),
-                        tr(cx, "p04_draft_detail").to_owned(),
+                        tr(cx, "ad_draft_disc_t").replace("{fileName}", &items[failed].name),
+                        tr(cx, "ad_draft_disc_m").to_owned(),
                     )));
                 }
+            }
+            if matches!(closing, Closing::Window | Closing::Quit) {
+                primary.read(cx).save_session(cx);
             }
             match closing {
                 Closing::Tab(..) => {
@@ -331,7 +361,9 @@ async fn process(
         })
         .ok()??;
     if let Err((title, detail)) = failure {
-        ask(cx, title, detail, &["p04_btn_ok"]).await;
+        Prompt::ok(title, detail, Kind::Warning)
+            .ask(&owners[0], cx)
+            .await;
         return None;
     }
     Some(())

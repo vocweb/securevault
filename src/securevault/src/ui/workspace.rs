@@ -10,9 +10,16 @@ actions!(
 );
 actions!(workspace, [Save, SaveAs, SaveAll, CloseWindow]);
 actions!(zed, [Quit]);
-actions!(editor, [ReopenWithEncoding]);
+actions!(editor, [ReopenWithEncoding, Fold, UnfoldLines]);
 mod find;
 mod groups;
+mod navigation;
+pub(super) use navigation::{CommandPalette, GoBack, GoForward, GoToLine, QuickOpen, action_label};
+mod project_search;
+pub(super) use project_search::{ReplaceAll, ReplaceNext, ToggleIncludeIgnored};
+pub(super) mod files;
+use gpui_kit::component::menu::ContextMenuExt;
+mod session;
 use groups::{DragTab, Pane};
 use std::collections::BTreeMap;
 mod help_tip;
@@ -45,9 +52,11 @@ struct Document {
     number: usize,
     kind: &'static str,
     token: &'static str,
+    syntax_override: Option<&'static str>,
     eol: &'static str,
     wrap: bool,
     whitespace: bool,
+    selection_only: bool,
     pinned: bool,
 }
 
@@ -73,7 +82,48 @@ fn file_type(name: &str) -> (&'static str, &'static str) {
     ("File", "ft_default")
 }
 
+static SYNTAX_NAMES: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    let catalog: BTreeMap<&str, serde_json::Value> =
+        serde_json::from_str(include_str!("../../assets/languages.json")).unwrap();
+    let mut names: Vec<_> = catalog.into_keys().collect();
+    names.insert(0, "plaintext");
+    names
+});
+
+fn syntax_labels(cx: &App) -> &'static [&'static str] {
+    static LANGUAGES: LazyLock<[Vec<&str>; 2]> = LazyLock::new(|| {
+        std::array::from_fn(|locale| {
+            SYNTAX_NAMES
+                .iter()
+                .map(|&name| {
+                    let name = if name == "plaintext" { "plain" } else { name };
+                    LABELS[locale][&format!("lang_{name}")].as_str()
+                })
+                .collect()
+        })
+    });
+    &LANGUAGES[usize::from(prefs(cx).appearance.vietnamese)]
+}
+
 impl Document {
+    fn syntax(&self) -> &'static str {
+        self.syntax_override
+            .unwrap_or_else(|| securevault::appearance::syntax_language(self.path.as_deref()))
+    }
+
+    fn syntax_index(&self) -> usize {
+        let name = self.syntax();
+        SYNTAX_NAMES.iter().position(|&s| s == name).unwrap_or(0)
+    }
+
+    fn refresh_syntax(&self, cx: &mut Context<Workspace>) {
+        let language = self.syntax();
+        self.binding.file.set_language(language.to_owned());
+        for pane in self.editor.read(cx).panes() {
+            pane.update(cx, |state, cx| state.set_highlighter(language, cx));
+        }
+    }
+
     fn name(&self, cx: &App) -> String {
         self.path
             .as_ref()
@@ -91,15 +141,21 @@ impl Document {
 
 struct Entry {
     path: PathBuf,
+    group_header: bool,
     expanded: Option<bool>,
     size: Option<String>,
 }
 
 pub struct Workspace {
     batch: bool,
+    navigation: navigation::Navigation,
+    files: files::Panel,
+    preview: Option<pane::Preview>,
+    project_search: project_search::SearchTab,
     banner_focus: HashMap<usize, Vec<FocusHandle>>,
     reloaded: Option<(String, std::time::Instant)>,
     entries: Vec<Entry>,
+    tree: open::Tree,
     docs: Vec<Document>,
     panes: BTreeMap<usize, Pane>,
     layout: Layout,
@@ -112,6 +168,11 @@ pub struct Workspace {
     sidebar: bool,
     sidebar_width: f32,
     save_error: Option<settings::DialogFocus>,
+    open_notice: Option<open::OpenNotice>,
+    save_notice: Option<save::Notice>,
+    deferred_opens: Vec<open::Continuation>,
+    deferred_focus: Option<EntityId>,
+    pending_notices: std::collections::VecDeque<save::Pending>,
 }
 
 impl Workspace {
@@ -150,9 +211,14 @@ impl Workspace {
         windows.push((window.window_handle(), weak));
         let mut this = Self {
             batch: false,
+            navigation: Default::default(),
+            project_search: Default::default(),
             reloaded: None,
+            files: files::Panel::new(cx),
+            preview: None,
             banner_focus: HashMap::new(),
             entries: Vec::new(),
+            tree: open::Tree::default(),
             docs: Vec::new(),
             panes: BTreeMap::from([(0, Pane::new(0, window, cx))]),
             layout: Layout::Single,
@@ -165,23 +231,14 @@ impl Workspace {
             generation: 0,
             zoom: 0.,
             save_error: None,
+            open_notice: None,
+            save_notice: None,
+            deferred_opens: Vec::new(),
+            deferred_focus: None,
+            pending_notices: Default::default(),
         };
         if let Some(folder) = folder {
             this.expand(folder, true, window, cx);
-        }
-        if let Some(path) = &path {
-            if let Some(folder) = path.parent().filter(|p| p.file_name().is_some()) {
-                this.entries.push(Entry {
-                    path: folder.to_owned(),
-                    expanded: Some(true),
-                    size: None,
-                });
-            }
-            this.entries.push(Entry {
-                path: path.clone(),
-                expanded: None,
-                size: None,
-            });
         }
         this.add(path, text, false, window, cx);
         let workspace = cx.weak_entity();
@@ -211,6 +268,7 @@ impl Workspace {
                 .iter()
                 .map(|e| Entry {
                     path: e["path"].as_str().unwrap().into(),
+                    group_header: false,
                     expanded: e["expanded"].as_bool(),
                     size: e["size"].as_str().map(str::to_owned),
                 })
@@ -259,16 +317,45 @@ impl Workspace {
             cx.refresh_windows();
         })
         .detach();
-        cx.observe_global::<Preferences>(|this, cx| {
+        let mut settings = prefs(cx).editor.clone();
+        cx.observe_global_in::<Preferences>(window, move |this, w, cx| {
             let appearance = prefs(cx).appearance.clone();
             let palette = appearance.palette(prefs(cx).dark);
-            for doc in &this.docs {
+            let next = &prefs(cx).editor;
+            let changed = *next != settings;
+            let old = std::mem::replace(&mut settings, next.clone());
+            for doc in &mut this.docs {
+                if changed {
+                    if old.wrap_override != settings.wrap_override {
+                        doc.wrap = settings
+                            .wrap_override
+                            .unwrap_or(matches!(doc.syntax(), "markdown" | "plaintext"));
+                    }
+                    if (old.whitespace, old.selection_only)
+                        != (settings.whitespace, settings.selection_only)
+                    {
+                        doc.whitespace = settings.whitespace;
+                        doc.selection_only = settings.selection_only;
+                    }
+                    doc.editor.update(cx, |editor, cx| {
+                        for (_, pane) in editor.views() {
+                            pane.update(cx, |s, cx| doc.apply_controls(s, w, cx));
+                        }
+                    });
+                }
                 doc.editor.update(cx, |s, cx| s.apply_palette(palette, cx));
             }
             cx.notify();
         })
         .detach();
         this
+    }
+
+    fn modal_open(&self) -> bool {
+        self.navigation.is_open()
+            || self.save_error.is_some()
+            || self.open_notice.is_some()
+            || self.save_notice.is_some()
     }
 
     fn set_mode(&mut self, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
@@ -282,8 +369,37 @@ impl Workspace {
     fn close_error(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut focus) = self.save_error.take() {
             focus.restore(w, cx);
+            self.show_next_notice(w, cx);
             cx.notify();
         }
+    }
+
+    fn show_standalone_file(&mut self, path: &std::path::Path) {
+        if self.entries.iter().any(|entry| entry.path == path) {
+            return;
+        }
+        let row = Entry {
+            path: path.to_owned(),
+            group_header: false,
+            expanded: None,
+            size: None,
+        };
+        if let Some(folder) = path.parent().filter(|p| p.file_name().is_some()) {
+            if let Some(index) = self.entries.iter().rposition(|entry| {
+                entry.path == folder
+                    || (entry.expanded.is_none() && entry.path.parent() == Some(folder))
+            }) {
+                self.entries.insert(index + 1, row);
+                return;
+            }
+            self.entries.push(Entry {
+                path: folder.to_owned(),
+                group_header: true,
+                expanded: Some(true),
+                size: None,
+            });
+        }
+        self.entries.push(row);
     }
 
     fn add(
@@ -294,13 +410,35 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 単独ファイルを開いても、親フォルダー全体を検索対象にしない。
+        // Không mở rộng phạm vi tìm kiếm tới thư mục cha khi mở từng tệp lẻ.
+        if self.tree.roots.is_empty()
+            && let Some(path) = &path
+        {
+            self.show_standalone_file(path);
+        }
         let (kind, token) = path
             .as_ref()
             .map(|p| file_type(&p.to_string_lossy()))
             .unwrap_or(("FilePen", "muted_foreground"));
-        let eol = if text.contains("\r\n") { "crlf" } else { "lf" };
-        let wrap = matches!(token, "ft_md" | "ft_default" | "muted_foreground");
-        binding.file.set_language(token.to_owned());
+        let settings = &prefs(cx).editor;
+        let binding = if path.is_none() && !binding.file.dirty() {
+            save::Binding::untitled(settings)
+        } else {
+            binding
+        };
+        let eol = if binding.file.newline() == securevault::local::Newline::CrLf {
+            "crlf"
+        } else {
+            "lf"
+        };
+        let wrap = settings.wrap_override.unwrap_or(matches!(
+            securevault::appearance::syntax_language(path.as_deref()),
+            "markdown" | "plaintext"
+        ));
+        binding
+            .file
+            .set_language(securevault::appearance::syntax_language(path.as_deref()).into());
         let editor = cx.new(|cx| SplitEditor::single(text, w, cx));
         let appearance = prefs(cx).appearance.clone();
         let palette = appearance.palette(prefs(cx).dark);
@@ -335,6 +473,7 @@ impl Workspace {
             self.next += 1;
         }
         self.docs.push(Document {
+            syntax_override: None,
             binding,
             alert: banner::Alert::default(),
             autosave_failed: false,
@@ -346,7 +485,8 @@ impl Workspace {
             token,
             eol,
             wrap,
-            whitespace: false,
+            whitespace: prefs(cx).editor.whitespace,
+            selection_only: prefs(cx).editor.selection_only,
             pinned: false,
         });
         self.activate(self.docs.len() - 1, self.focused, preview, w, cx);
@@ -368,7 +508,34 @@ impl Workspace {
         self.activate(index, self.focused, event.click_count() == 1, w, cx);
     }
 
+    fn set_fold(&self, fold: bool, cx: &mut Context<Self>) {
+        if self.search_selected(self.focused) {
+            return;
+        }
+        let tab = self.current();
+        let state = self.docs[tab.doc].editor.read(cx).pane(tab.view).clone();
+        state.update(cx, |s, cx| {
+            let line = s.cursor_position().line as usize;
+            if let Some(start) = s
+                .fold_candidates()
+                .iter()
+                .filter(|f| {
+                    f.start_line <= line
+                        && line < f.end_line
+                        && s.display_map().is_folded_at(f.start_line) != fold
+                })
+                .map(|f| f.start_line)
+                .max()
+            {
+                s.set_folded(start, fold, cx);
+            }
+        });
+    }
+
     fn edit(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
+        if self.search_selected(self.focused) {
+            return;
+        }
         let tab = self.current();
         let doc = &self.docs[tab.doc];
         doc.editor
@@ -389,31 +556,49 @@ impl Workspace {
         self.activate(index, self.focused, false, w, cx);
     }
 
-    fn title(&self, cx: &Context<Self>) -> Div {
+    fn title(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = palette(cx);
-        row()
+        let bar = component::TitleBar::new()
             .h(px(38.))
-            .flex_shrink_0()
             .pl(px(if cfg!(target_os = "macos") { 88. } else { 12. }))
-            .pr(px(10.))
+            .pr(px(if cfg!(target_os = "macos") { 10. } else { 0. }))
             .bg(p.color("title_bar"))
+            .on_close_window(cx.listener(|s, _, w, cx| {
+                s.close_request(save::Closing::Window, w, cx);
+            }))
             .child(
-                tool("toggle_sidebar", "PanelLeft", 24., false, cx).on_click(cx.listener(
-                    |s, _, _, cx| {
+                tool("toggle_sidebar", "PanelLeft", 24., false, cx)
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                    .on_click(cx.listener(|s, _, _, cx| {
                         s.sidebar = !s.sidebar;
                         cx.notify();
-                    },
-                )),
-            )
-            .child(
-                spacer()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    })),
             )
             .child(
                 tool("settings", "Settings", 24., false, cx)
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                     .on_click(|_, _, cx| settings::open(cx)),
-            )
+            );
+        let server_title =
+            cfg!(target_os = "linux") && matches!(w.window_decorations(), Decorations::Server);
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(bar)
+            .when(!server_title, |outer| {
+                outer.child(
+                    row()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.color("foreground"))
+                        .child(tr(cx, "app_name")),
+                )
+            })
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> Div {
@@ -426,6 +611,9 @@ impl Workspace {
         let handle_highlight = p.color("sidebar_resize");
         let mut tree = col()
             .id("tree")
+            .track_focus(&self.files.focus)
+            .key_context("ProjectPanel")
+            .on_key_down(cx.listener(Self::tree_key))
             .role(Role::Tree)
             .flex_1()
             .min_h_0()
@@ -435,17 +623,8 @@ impl Workspace {
             .px(px(6.))
             .gap(px(1.));
         let mut root: Option<&std::path::Path> = None;
-        let mut collapsed: Option<&std::path::Path> = None;
-        for (i, entry) in self.entries.iter().enumerate() {
-            if collapsed.is_some_and(|parent| entry.path.starts_with(parent)) {
-                continue;
-            }
+        for (i, entry) in self.visible_entries() {
             let folder = entry.expanded;
-            collapsed = if folder == Some(false) {
-                Some(&entry.path)
-            } else {
-                None
-            };
             let doc = self
                 .docs
                 .iter()
@@ -471,7 +650,11 @@ impl Workspace {
                     0
                 }
             };
-            let selected = doc == Some(self.current().doc);
+            let selected = if self.tree.selection.is_empty() {
+                doc == Some(self.current().doc)
+            } else {
+                self.tree.selection.contains(&entry.path)
+            };
             let item = row()
                 .id(("file", i))
                 .role(Role::TreeItem)
@@ -518,22 +701,49 @@ impl Workspace {
                             .bg(p.color("foreground")),
                     )
                 });
-            tree = tree.child(item.cursor_pointer().on_click(cx.listener(
-                move |s, event: &ClickEvent, w, cx| {
-                    if let Some(index) = doc {
-                        s.click_document(index, event, w, cx);
-                    } else if folder.is_some() {
-                        s.folder(i, w, cx);
-                    } else {
-                        s.open_paths(
-                            vec![s.entries[i].path.clone()],
-                            event.click_count() == 1,
-                            w,
-                            cx,
-                        );
-                    }
-                },
-            )));
+            let target = entry.path.clone();
+            let menu_target = target.clone();
+            let owner = cx.weak_entity();
+            let item = item.on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
+                s.import_entries(paths.paths().to_vec(), target.clone(), w, cx);
+            }));
+            tree = tree.child(
+                item.cursor_pointer()
+                    .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                        if s.select_tree(i, event, w, cx) {
+                            return;
+                        }
+                        if event.modifiers().platform || event.modifiers().control {
+                            let selection = &mut s.tree.selection;
+                            if selection.is_empty()
+                                && let Some(path) = &s.docs[s.panes[&s.focused].tab().doc].path
+                            {
+                                selection.insert(path.clone());
+                            }
+                            let path = &s.entries[i].path;
+                            if !selection.remove(path) {
+                                selection.insert(path.clone());
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        s.tree.selection.clear();
+                        s.tree.selection.insert(s.entries[i].path.clone());
+                        if let Some(index) = doc {
+                            s.click_document(index, event, w, cx);
+                        } else if folder.is_some() {
+                            s.folder(i, w, cx);
+                        } else {
+                            s.open_paths(
+                                vec![s.entries[i].path.clone()],
+                                event.click_count() == 1,
+                                w,
+                                cx,
+                            );
+                        }
+                    }))
+                    .context_menu(move |menu, _, cx| files::menu(menu, &owner, &menu_target, cx)),
+            );
         }
         col()
             .relative()
@@ -553,7 +763,7 @@ impl Workspace {
                     .gap(px(2.))
                     .child(
                         tool("new_file", "FilePlus", 20., false, cx)
-                            .on_click(cx.listener(|s, _, w, cx| s.new_file(w, cx))),
+                            .on_click(cx.listener(|s, _, w, cx| s.new_entry(false, w, cx))),
                     )
                     .children(
                         [
@@ -561,9 +771,13 @@ impl Workspace {
                             ("import", "Import"),
                             ("more", "Ellipsis"),
                         ]
-                        .map(|(id, glyph)| tool(id, glyph, 20., false, cx).cursor_default()),
+                        .map(|(id, glyph)| {
+                            tool(id, glyph, 20., false, cx)
+                                .on_click(cx.listener(move |s, _, w, cx| s.tree_tool(id, w, cx)))
+                        }),
                     ),
             )
+            .children(self.entry_input(cx))
             .child(tree)
             .child(
                 row()
@@ -620,7 +834,7 @@ impl Workspace {
         let tabs = pane.tabs.iter().enumerate().map(|(i, tab)| {
             let doc = &self.docs[tab.doc];
             let index = tab.doc;
-            let active = i == pane.selected;
+            let active = i == pane.selected && !self.search_selected(id);
             let dirty = doc.dirty(cx);
             let name = SharedString::from(self.display_name(index, cx));
             let mut run = window.text_style().to_run(name.len());
@@ -730,7 +944,8 @@ impl Workspace {
                     .min_w_0()
                     .overflow_x_scroll()
                     .track_scroll(&pane.scroll)
-                    .children(tabs),
+                    .children(tabs)
+                    .children(self.search_tab(id, cx)),
             )
             .child(self.pane_tools(id, cx))
     }
@@ -738,7 +953,7 @@ impl Workspace {
     fn pane_tools(&self, id: usize, cx: &Context<Self>) -> Div {
         let split = self.layout == Layout::Right;
         let preview = matches!(self.layout, Layout::Preview(_));
-        let enabled = preview || self.docs[self.panes[&id].tab().doc].token == "ft_md";
+        let enabled = preview || self.docs[self.panes[&id].tab().doc].syntax() == "markdown";
         row()
             .flex_grow_1()
             .flex_shrink_0()
@@ -786,16 +1001,6 @@ impl Workspace {
         let tab = self.current();
         let doc = &self.docs[tab.doc];
         let p = palette(cx);
-        let pos = doc
-            .editor
-            .read(cx)
-            .pane(tab.view)
-            .read(cx)
-            .cursor_position();
-        let location = tr(cx, "st_ln")
-            .replace("{line}", &(pos.line + 1).to_string())
-            .replace("{column}", &(pos.character + 1).to_string());
-        let dirty = doc.dirty(cx);
         let autosave = if !prefs(cx).autosave {
             "st_autosave_off"
         } else if doc.alert.disk.is_some() {
@@ -806,7 +1011,7 @@ impl Workspace {
             "p04_st_autosave_on"
         };
         let separator = || div().w(px(1.)).h(px(12.)).bg(p.color("border"));
-        row()
+        let bar = row()
             .h(px(26.))
             .flex_shrink_0()
             .pt(px(1.))
@@ -819,12 +1024,29 @@ impl Workspace {
             .line_height(px(13.))
             .whitespace_nowrap()
             .text_color(p.color("muted_foreground"))
+            .child(env!("CARGO_PKG_VERSION"))
+            .child(separator())
             .child(tr(cx, autosave).replace("{fileName}", &self.display_name(tab.doc, cx)))
+            .children(self.navigation.status(cx))
             .when_some(self.reloaded.as_ref(), |d, (file, _)| {
                 d.child(separator())
                     .child(tr(cx, "p04_st_reloaded").replace("{fileName}", file))
-            })
-            .child(spacer())
+            });
+        if self.search_selected(self.focused) {
+            return bar.children(self.project_search_notice(cx));
+        }
+
+        let pos = doc
+            .editor
+            .read(cx)
+            .pane(tab.view)
+            .read(cx)
+            .cursor_position();
+        let location = tr(cx, "st_ln")
+            .replace("{line}", &(pos.line + 1).to_string())
+            .replace("{column}", &(pos.character + 1).to_string());
+        let dirty = doc.dirty(cx);
+        bar.child(spacer())
             .child(location)
             .child(separator())
             .child(
@@ -839,14 +1061,13 @@ impl Workspace {
             .child(separator())
             .child(tr(cx, doc.eol))
             .child(separator())
-            .child(tr(
-                cx,
-                match doc.token {
-                    "ft_md" => "lang_markdown",
-                    "ft_php" => "lang_php",
-                    _ => "lang_plain",
-                },
-            ))
+            .child(
+                div()
+                    .id("syntax-language")
+                    .cursor_pointer()
+                    .child(syntax_labels(cx)[doc.syntax_index()])
+                    .on_click(cx.listener(|s, _, w, cx| s.choose_syntax(w, cx))),
+            )
             .child(separator())
             .child(
                 row()
@@ -872,6 +1093,8 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.track_navigation(cx);
+        self.check_project_search(w, cx);
         let width =
             w.viewport_size().width - px(if self.sidebar { self.sidebar_width } else { 0. });
         if self.tab_width != width {
@@ -887,21 +1110,36 @@ impl Render for Workspace {
                 .entry(*id)
                 .or_insert_with(|| (0..3).map(|_| cx.focus_handle().tab_stop(true)).collect());
         }
+        self.sync_preview(cx);
         let p = palette(cx);
         let panes = self.render_panes(w, cx);
         col()
+            .key_context("Workspace")
             .size_full()
             .overflow_hidden()
             .text_size(px(13.))
             .text_color(p.color("foreground"))
-            .when(self.save_error.is_none(), |root| {
-                root.when_some(self.current().find.as_ref(), find::FindBar::bind)
+            .when(!self.modal_open(), |root| {
+                let root = self.bind_tree(root, w, cx);
+                self.bind_navigation(root, w, cx)
+                    .when_some(
+                        self.current()
+                            .find
+                            .as_ref()
+                            .filter(|_| !self.search_selected(self.focused)),
+                        find::FindBar::bind,
+                    )
+                    .on_action(
+                        cx.listener(|s, _: &ProjectSearch, w, cx| s.open_project_search(w, cx)),
+                    )
                     .on_action(
                         cx.listener(|s, _: &FocusBanner, w, cx| s.focus_banner(s.focused, w, cx)),
                     )
-                    .on_action(
-                        cx.listener(|s, _: &ReopenWithEncoding, w, cx| s.choose_encoding(w, cx)),
-                    )
+                    .on_action(cx.listener(|s, _: &ReopenWithEncoding, w, cx| {
+                        if !s.search_selected(s.focused) {
+                            s.choose_encoding(w, cx)
+                        }
+                    }))
                     .on_action(cx.listener(|s, _: &Save, w, cx| s.run_save(Operation::Save, w, cx)))
                     .on_action(cx.listener(|s, _: &SaveAs, w, cx| s.run_save(Operation::As, w, cx)))
                     .on_action(cx.listener(|s, _: &ReloadFromDisk, w, cx| {
@@ -944,6 +1182,7 @@ impl Render for Workspace {
                         let index = s.current().doc;
                         let doc = &mut s.docs[index];
                         doc.whitespace = !doc.whitespace;
+                        doc.selection_only = false;
                         doc.editor.update(cx, |editor, cx| {
                             for (_, pane) in editor.views() {
                                 pane.update(cx, |state, cx| {
@@ -963,10 +1202,26 @@ impl Render for Workspace {
                     .on_action(cx.listener(|s, _: &OpenPath, w, cx| s.pick(false, w, cx)))
                     .on_action(cx.listener(|s, _: &OpenFolder, w, cx| s.pick(true, w, cx)))
                     .on_action(cx.listener(|s, _: &CloseTab, w, cx| {
-                        s.close_tab(s.focused, s.panes[&s.focused].selected, w, cx);
+                        if !s.close_project_search(w, cx) {
+                            s.close_tab(s.focused, s.panes[&s.focused].selected, w, cx);
+                        }
                     }))
-                    .on_action(cx.listener(|s, _: &PreviewMarkdown, w, cx| s.toggle_preview(w, cx)))
-                    .on_action(cx.listener(|s, _: &NewFile, w, cx| s.new_file(w, cx)))
+                    .on_action(cx.listener(|s, _: &PreviewMarkdown, w, cx| {
+                        if !s.search_selected(s.focused) {
+                            s.toggle_preview(w, cx)
+                        }
+                    }))
+                    .on_action(cx.listener(|s, _: &Fold, _, cx| s.set_fold(true, cx)))
+                    .on_action(cx.listener(|s, _: &UnfoldLines, _, cx| s.set_fold(false, cx)))
+                    .on_action(cx.listener(|_, _: &Help, w, cx| help::open(false, w, cx)))
+                    .on_action(cx.listener(|_, _: &HelpKeys, w, cx| help::open(true, w, cx)))
+                    .on_action(cx.listener(|s, _: &NewFile, w, cx| {
+                        if s.files.focus.is_focused(w) {
+                            s.new_entry(false, w, cx)
+                        } else {
+                            s.new_file(w, cx)
+                        }
+                    }))
                     .on_action(
                         cx.listener(|s, _: &SelectLine, w, cx| s.edit(Command::SelectLine, w, cx)),
                     )
@@ -1016,25 +1271,8 @@ impl Render for Workspace {
                     .on_action(
                         cx.listener(|s, _: &DarkMode, w, cx| s.set_mode(Choice::Dark, w, cx)),
                     )
-                    .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                        let m = e.keystroke.modifiers;
-                        if !cfg!(target_os = "macos") && m.control && !m.alt && !m.platform {
-                            match (e.keystroke.key.as_str(), m.shift) {
-                                (",", false) => settings::open(cx),
-                                ("b", false) => {
-                                    s.sidebar = !s.sidebar;
-                                    cx.notify();
-                                }
-                                ("v", true) if s.docs[s.current().doc].token == "ft_md" => {
-                                    s.toggle_preview(w, cx)
-                                }
-                                _ => return,
-                            }
-                            cx.stop_propagation();
-                        }
-                    }))
             })
-            .child(self.title(cx))
+            .child(self.title(w, cx))
             .child(
                 div()
                     .flex()
@@ -1050,6 +1288,15 @@ impl Render for Workspace {
                     ),
             )
             .child(self.status(cx))
+            .children(self.render_navigation(w, cx))
+            .when_some(self.save_notice.as_ref(), |root, notice| {
+                root.on_action(|_: &OpenSettings, _, cx| cx.stop_propagation())
+                    .child(notice.render(w, cx))
+            })
+            .when_some(self.open_notice.as_ref(), |root, notice| {
+                root.on_action(|_: &OpenSettings, _, cx| cx.stop_propagation())
+                    .child(notice.render(w, cx))
+            })
             .when_some(self.save_error.as_ref(), |root, focus| {
                 root.on_action(|_: &OpenSettings, _, cx| cx.stop_propagation())
                     .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {

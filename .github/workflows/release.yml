@@ -1,0 +1,106 @@
+name: SecureVault beta
+on:
+  push:
+    branches: ['release/v*-beta.*']
+    tags: ['v*-beta.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: securevault-beta
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: src/securevault
+        run: |
+          set -euo pipefail
+          tag=v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+          [[ "${GITHUB_REF_NAME#release/}" == "$tag" || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          if gh release view "$tag" --json isDraft,targetCommitish > "$RUNNER_TEMP/release.json"; then
+            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha' "$RUNNER_TEMP/release.json"
+          else
+            gh release create "$tag" --draft --prerelease --target "$GITHUB_SHA" --title "SecureVault R1 $tag" --notes-file packaging/release-notes.md
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: draft
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: src/securevault
+    env:
+      TAG: ${{ needs.draft.outputs.tag }}
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libx11-xcb-dev libvulkan-dev libasound2-dev libssl-dev desktop-file-utils
+      - if: runner.os == 'macOS'
+        run: xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Test and build the pinned source
+        run: |
+          rustup show active-toolchain
+          rustc -Vv
+          cargo test --locked --release --lib --bin securevault --test editor_io --test document_views
+          cargo build --release --locked --bin securevault
+      - name: Package and inspect the archive
+        run: bash packaging/package.sh "${TAG#v}"
+      - name: Attach only to the matching draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" --json isDraft,targetCommitish | jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
+          gh release upload "$TAG" target/dist/SecureVault-* --clobber
+
+  checksums:
+    needs: [draft, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.draft.outputs.tag }}
+    steps:
+      - name: Verify the three downloads and attach SHA256SUMS
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json isDraft,targetCommitish,assets | jq -e --arg sha "$GITHUB_SHA" --arg v "${TAG#v}" '
+            .isDraft
+            and .targetCommitish == $sha
+            and ([.assets[].name | select(startswith("SecureVault-"))] | sort)
+              == (["linux-x64.AppImage", "macos-arm64.dmg", "windows-x64.zip"] | map("SecureVault-\($v)-\(.)") | sort)
+          '
+          gh release download "$TAG" --pattern 'SecureVault-*' --clobber
+          sha256sum SecureVault-"${TAG#v}"-{linux-x64.AppImage,macos-arm64.dmg,windows-x64.zip} > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber

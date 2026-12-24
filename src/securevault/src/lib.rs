@@ -3,6 +3,8 @@ pub mod commands;
 pub mod editor;
 pub mod local;
 pub mod search;
+pub mod settings;
+pub mod workspace;
 
 use gpui_kit::component::RopeExt;
 use gpui_kit::component::input::{Editor, EditorState, InputEditsEvent, Redo, Rope, Undo};
@@ -86,6 +88,7 @@ impl Patch {
 struct EditorView {
     pane: Entity<EditorState>,
     selections: Selections,
+    whole_occurrences: bool,
     echoes: usize,
     search: search::Search,
     _subscriptions: [Subscription; 2],
@@ -119,7 +122,11 @@ impl EditorView {
                 && view.pane == pane
                 && state.text() == &editor.history[editor.current].text
             {
-                view.selections = state.selections();
+                let selections = state.selections();
+                if view.selections != selections {
+                    view.whole_occurrences = false;
+                    view.selections = selections;
+                }
             }
         });
         let edits = cx.subscribe_in(
@@ -131,6 +138,7 @@ impl EditorView {
         );
         Self {
             selections: pane.read(cx).selections(),
+            whole_occurrences: false,
             pane,
             echoes: 0,
             search: search::Search::default(),

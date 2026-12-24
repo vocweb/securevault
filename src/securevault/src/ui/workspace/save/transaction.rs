@@ -14,39 +14,13 @@ impl Operation {
     }
 }
 
-pub(super) async fn ask(
-    cx: &mut AsyncWindowContext,
-    title: String,
-    detail: String,
-    keys: &[&str],
-) -> Option<usize> {
-    let level = match keys {
-        ["cancel", "p04_recreate"] => PromptLevel::Info,
-        ["retry", "save_as", "cancel"] => PromptLevel::Critical,
-        _ => PromptLevel::Warning,
-    };
-    #[cfg(target_os = "macos")]
-    return cx
-        .update(|w, cx| macos::alert(w, cx, level, &title, &detail, keys))
-        .ok()??
-        .await;
-    #[cfg(not(target_os = "macos"))]
-    cx.update(|w, cx| {
-        let buttons = keys
-            .iter()
-            .map(|key| {
-                if *key == "cancel" {
-                    PromptButton::cancel(tr(cx, key))
-                } else {
-                    PromptButton::Other(tr(cx, key).into())
-                }
-            })
-            .collect::<Vec<_>>();
-        w.prompt(level, &title, Some(&detail), &buttons, cx)
-    })
-    .ok()?
-    .await
-    .ok()
+fn target_label(path: &Path) -> String {
+    let short = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|dir| path.strip_prefix(dir).ok())
+        .unwrap_or(path);
+    short.to_string_lossy().into_owned()
 }
 
 fn occupied(s: &Workspace, index: usize, target: &Target, w: &Window, cx: &App) -> bool {
@@ -83,9 +57,11 @@ async fn attempt(
     weak: &WeakEntity<Workspace>,
     id: EntityId,
     op: Operation,
+    chosen: &mut Option<PathBuf>,
+    #[cfg(target_os = "macos")] confirmed: &mut Option<macos::Version>,
     cx: &mut AsyncWindowContext,
 ) -> Result<(), Error> {
-    let (name, path, revision, disk) = weak
+    let (name, path, revision, _disk) = weak
         .update_in(cx, |s, _, cx| {
             let i = s.index(id)?;
             let d = &mut s.docs[i];
@@ -100,74 +76,128 @@ async fn attempt(
         .ok_or(Error::Cancelled)?;
     let mut target = None;
     if op == As {
-        let dir = path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_owned)
-            .or_else(std::env::home_dir)
-            .ok_or(Error::ChooseTarget)?;
-        let suggested = path
-            .as_ref()
-            .and_then(|p| p.file_name()?.to_str())
-            .unwrap_or(&name);
+        let changed = chosen.is_some();
+        if !changed {
+            let dir = path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_owned)
+                .or_else(std::env::home_dir)
+                .ok_or(Error::ChooseTarget)?;
+            let suggested = path
+                .as_ref()
+                .and_then(|p| p.file_name()?.to_str())
+                .unwrap_or(&name);
+            #[cfg(target_os = "macos")]
+            let (picked, version) = cx
+                .update(|w, cx| {
+                    let key = if _disk == Disk::Current {
+                        "p04_dlg_saveas_m"
+                    } else {
+                        "p04_dlg_saveas_m_changed"
+                    };
+                    macos::save_panel(
+                        w,
+                        &dir,
+                        suggested,
+                        &tr(cx, key).replace("{fileName}", &name),
+                    )
+                })
+                .ok()
+                .flatten()
+                .ok_or(Error::Io(ErrorKind::Other))?
+                .await
+                .ok_or(Error::Cancelled)?;
+            #[cfg(target_os = "macos")]
+            {
+                *confirmed = Some(version);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let picked = cx
+                .update(|_, cx| cx.prompt_for_new_path(&dir, Some(suggested)))
+                .map_err(|_| Error::Cancelled)?
+                .await
+                .map_err(|_| Error::Cancelled)?
+                .map_err(|_| Error::Io(ErrorKind::Other))?
+                .ok_or(Error::Cancelled)?;
+            *chosen = Some(picked);
+        }
+        let picked = chosen.as_ref().ok_or(Error::ChooseTarget)?;
         #[cfg(target_os = "macos")]
-        let picked = cx
-            .update(|w, cx| {
-                let key = if disk == Disk::Current {
-                    "p04_dlg_saveas_m"
-                } else {
-                    "p04_dlg_saveas_m_changed"
+        let (dest, changed) = {
+            let path = picked.clone();
+            let confirmed = confirmed.ok_or(Error::Cancelled)?;
+            cx.background_spawn(async move {
+                // ファイルが消えても、確認した親ディレクトリ以外には保存しない。
+                // Dù tệp biến mất, không ghi vào thư mục khác với thư mục đã chọn.
+                let inspect = || {
+                    macos::Version::read(&path)
+                        .filter(|v| v.parent == confirmed.parent)
+                        .ok_or(Error::Io(ErrorKind::Other))
                 };
-                macos::save_panel(
-                    w,
-                    &dir,
-                    suggested,
-                    &tr(cx, key).replace("{fileName}", &name),
-                )
+                let before = inspect()?;
+                let target = Target::read(&path)?;
+                let after = inspect()?;
+                if !target.exists() && (confirmed.file.is_some() || changed) {
+                    return Err(Error::Io(ErrorKind::NotFound));
+                }
+                let changed = changed || before != confirmed || after != confirmed;
+                Ok::<_, Error>((target, changed))
+            })
+            .await?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let dest = destination(cx, picked.clone()).await?;
+        let (same, busy) = weak
+            .update_in(cx, |s, w, cx| {
+                let i = s.index(id)?;
+                let doc = &s.docs[i];
+                let same = doc.binding.file.disk() != Disk::Current
+                    && doc.id.matches(doc.path.as_deref(), dest.path(), dest.id());
+                Some((same, occupied(s, i, &dest, w, cx)))
             })
             .ok()
             .flatten()
-            .ok_or(Error::Io(ErrorKind::Other))?
-            .await
             .ok_or(Error::Cancelled)?;
-        #[cfg(not(target_os = "macos"))]
-        let picked = cx
-            .update(|_, cx| cx.prompt_for_new_path(&dir, Some(suggested)))
-            .map_err(|_| Error::Cancelled)?
-            .await
-            .map_err(|_| Error::Cancelled)?
-            .map_err(|_| Error::Io(ErrorKind::Other))?
-            .ok_or(Error::Cancelled)?;
-        let dest = destination(cx, picked).await?;
-        if disk != Disk::Current
-            && path.as_deref() == Some(dest.path())
-            && weak
-                .update_in(cx, |s, _, _| {
-                    s.index(id)
-                        .is_none_or(|i| s.docs[i].binding.file.disk() != Disk::Current)
+        if same {
+            let prompt = cx
+                .update(|_, cx| Prompt {
+                    body: Body::Path("ad_target", picked.clone()),
+                    ..Prompt::ok(
+                        tr(cx, "ad_sar_self_t").replace("{fileName}", &name),
+                        tr(cx, "ad_sar_self_m").into(),
+                        Kind::Warning,
+                    )
                 })
-                .unwrap_or(true)
-        {
+                .map_err(|_| Error::Cancelled)?;
+            prompt.ask(weak, cx).await;
+            return Err(Error::Cancelled);
+        }
+        if busy {
             return Err(Error::Occupied);
         }
-        if dest.exists() {
-            let filename = dest
-                .path()
-                .file_name()
-                .ok_or(Error::ChooseTarget)?
-                .to_string_lossy();
-            let title = cx
-                .update(|_, cx| tr(cx, "p04_dlg_overwrite_t").replace("{fileName}", &filename))
+        // macOS は既存ファイルの置換を確認済みなので、変更後のみ再確認する。
+        // macOS đã xác nhận thay tệp có sẵn, chỉ hỏi lại khi đích đổi.
+        if dest.exists() && (changed || !cfg!(target_os = "macos")) {
+            let prompt = cx
+                .update(|_, cx| Prompt {
+                    title: tr(cx, "ad_sar_t").replace("{target}", &target_label(picked)),
+                    message: tr(
+                        cx,
+                        if changed {
+                            "ad_sar_m_changed"
+                        } else {
+                            "ad_sar_m"
+                        },
+                    )
+                    .into(),
+                    kind: Kind::Warning,
+                    body: Body::Path("ad_target", picked.clone()),
+                    buttons: &["p04_overwrite", "cancel"],
+                    first: 1,
+                })
                 .map_err(|_| Error::Cancelled)?;
-            if ask(
-                cx,
-                title,
-                dest.path().to_string_lossy().into_owned(),
-                &["cancel", "p04_overwrite"],
-            )
-            .await
-                != Some(1)
-            {
+            if !matches!(prompt.ask(weak, cx).await, Some((0, _))) {
                 return Err(Error::Cancelled);
             }
         }
@@ -190,7 +220,24 @@ async fn attempt(
                 Ok::<_, Error>((title, detail))
             })
             .map_err(|_| Error::Cancelled)??;
-        if ask(cx, title, detail, &["cancel", &format!("p04_{action}")]).await != Some(1) {
+        let (buttons, kind, body): (&'static [&'static str], _, _) = match op {
+            Recreate => (
+                &["p04_recreate", "cancel"],
+                Kind::Recreate,
+                Body::Path("ad_location", path.clone().ok_or(Error::ChooseTarget)?),
+            ),
+            Reload => (&["p04_reload", "cancel"], Kind::Warning, Body::None),
+            _ => (&["p04_overwrite", "cancel"], Kind::Warning, Body::None),
+        };
+        let prompt = Prompt {
+            title,
+            message: detail,
+            kind,
+            body,
+            buttons,
+            first: 1,
+        };
+        if !matches!(prompt.ask(weak, cx).await, Some((0, _))) {
             return Err(Error::Cancelled);
         }
     }
@@ -246,7 +293,10 @@ async fn attempt(
             let job = b.store.prepare_save(&b.file, request)?;
             snapshot = Some((doc.editor.read(cx).snapshot(), b.file.text()));
             b.changed = None;
-            Ok(cx.background_spawn(async move { (None, job.run_for_editor(root.as_deref())) }))
+            let user = config_file().map(|f| f.with_file_name("settings.json"));
+            Ok(cx.background_spawn(async move {
+                (None, job.run_for_editor(root.as_deref(), user.as_deref()))
+            }))
         })
         .map_err(|_| Error::Cancelled)??;
     let (store, result) = task.await;
@@ -296,14 +346,15 @@ async fn attempt(
 
 pub(super) fn reason(error: &Error) -> &'static str {
     match error {
-        Error::Blocked(Disk::Deleted) => "p04_reason_deleted",
-        Error::Blocked(Disk::Conflict) => "p04_reason_conflict",
-        Error::Io(ErrorKind::StorageFull) => "p04_reason_full",
-        Error::Io(ErrorKind::PermissionDenied) => "p04_reason_perm",
-        Error::Occupied => "p04_reason_occupied",
-        Error::Encode => "p04_reason_encode",
-        Error::Io(_) => "p04_reason_io",
-        _ => "p04_reason_unver",
+        Error::Cancelled => "ad_r_cancelled",
+        Error::Blocked(Disk::Deleted) => "ad_r_deleted",
+        Error::Blocked(Disk::Conflict) => "ad_r_conflict",
+        Error::Io(ErrorKind::StorageFull) => "ad_r_full",
+        Error::Io(ErrorKind::PermissionDenied) => "ad_r_perm",
+        Error::Occupied => "ad_r_occupied",
+        Error::Encode => "ad_r_encode",
+        Error::Io(_) => "ad_r_io",
+        _ => "ad_r_unver",
     }
 }
 
@@ -348,7 +399,56 @@ pub(super) async fn save(
             })
             .map_err(|_| Error::Cancelled)?;
         requested?;
-        let result = attempt(weak, id, op, cx).await;
+        let mut chosen = None;
+        #[cfg(target_os = "macos")]
+        let mut confirmed = None;
+        let result = loop {
+            let result = attempt(
+                weak,
+                id,
+                op,
+                &mut chosen,
+                #[cfg(target_os = "macos")]
+                &mut confirmed,
+                cx,
+            )
+            .await;
+            if op != As || !matches!(result, Err(Error::Blocked(Disk::Conflict))) {
+                break result;
+            }
+            let retry = weak
+                .update_in(cx, |s, _, cx| {
+                    let i = s.index(id)?;
+                    let d = &mut s.docs[i];
+                    d.binding.destination.take()?;
+                    d.alert.pending = true;
+                    d.alert.busy = None;
+                    cx.notify();
+                    Some(())
+                })
+                .ok()
+                .flatten();
+            if retry.is_none() {
+                break result;
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let volume = if !batch && matches!(result, Err(Error::Io(ErrorKind::StorageFull))) {
+            let path = weak
+                .update_in(cx, |s, _, _| {
+                    let d = &s.docs[s.index(id)?];
+                    chosen
+                        .as_ref()
+                        .or_else(|| d.binding.destination.as_ref().map(|(path, _)| path))
+                        .or(d.path.as_ref())
+                        .cloned()
+                })
+                .map_err(|_| Error::Cancelled)?;
+            cx.background_spawn(async move { path.as_deref().and_then(macos::volume_name) })
+                .await
+        } else {
+            None
+        };
         let alert = weak
             .update_in(cx, |s, w, cx| {
                 let i = s.index(id)?;
@@ -358,6 +458,7 @@ pub(super) async fn save(
                 d.alert.pending = false;
                 d.alert.busy = None;
                 d.reflect(false, w, cx);
+                cx.notify();
                 let Err(err) = &result else { return None };
                 if matches!(err, Error::Blocked(_)) && d.alert.disk.is_some() {
                     d.alert.note = Some(match op {
@@ -377,10 +478,10 @@ pub(super) async fn save(
                     d.autosave_failed = true;
                 }
                 d.alert.pending = true;
-                let dest = attempted
-                    .as_ref()
-                    .or(d.path.as_ref())
-                    .and_then(|p| p.parent())
+                let location = chosen.or(attempted).or_else(|| d.path.clone());
+                let dest = location
+                    .as_deref()
+                    .and_then(Path::parent)
                     .unwrap_or(Path::new(""));
                 let (title, detail) = match err {
                     Error::Io(ErrorKind::StorageFull) => ("p04_dlg_err_t", "p04_dlg_err_full_m"),
@@ -390,24 +491,55 @@ pub(super) async fn save(
                     Error::AfterReplace(..) | Error::Blocked(Disk::Uncertain) => {
                         ("p04_dlg_err_unver_t", "p04_dlg_err_unver_m")
                     }
-                    Error::Occupied => ("p04_dlg_err_t", "p04_err_occupied"),
-                    Error::Encode => ("p04_dlg_err_t", "p04_err_encode"),
-                    _ => ("p04_dlg_err_t", "p04_err_io"),
+                    Error::Occupied => ("p04_dlg_err_t", "ad_err_occ_m"),
+                    Error::Encode => ("p04_dlg_err_t", "ad_err_enc_m"),
+                    _ => ("p04_dlg_err_t", "ad_err_io_m"),
                 };
-                let label = |k| {
-                    tr(cx, k)
-                        .replace("{fileName}", &name)
-                        .replace("{folder}", &dest.to_string_lossy())
-                        .replace("{volume}", &dest.to_string_lossy())
+                let message = match err {
+                    Error::Occupied => tr(cx, detail).replace(
+                        "{target}",
+                        &location
+                            .as_deref()
+                            .map(target_label)
+                            .unwrap_or_else(|| name.clone()),
+                    ),
+                    Error::Encode => {
+                        tr(cx, detail).replace("{enc}", d.binding.file.encoding().label())
+                    }
+                    Error::Io(ErrorKind::StorageFull) => {
+                        #[cfg(not(target_os = "macos"))]
+                        let volume: Option<String> = None;
+                        let label = volume
+                            .as_deref()
+                            .map(std::borrow::Cow::Borrowed)
+                            .unwrap_or_else(|| dest.to_string_lossy());
+                        tr(cx, detail).replace("{volume}", &label)
+                    }
+                    Error::Io(ErrorKind::PermissionDenied) => {
+                        tr(cx, detail).replace("{folder}", &dest.to_string_lossy())
+                    }
+                    _ => tr(cx, detail).to_owned(),
                 };
-                Some((label(title), label(detail)))
+                Some(Prompt {
+                    title: tr(cx, title).replace("{fileName}", &name),
+                    message,
+                    kind: if matches!(
+                        err,
+                        Error::AfterReplace(..) | Error::Blocked(Disk::Uncertain)
+                    ) {
+                        Kind::Unverified
+                    } else {
+                        Kind::Error
+                    },
+                    body: location.map_or(Body::None, |path| Body::Path("ad_location", path)),
+                    buttons: &["cancel", "save_as", "retry"],
+                    first: if matches!(err, Error::Occupied) { 1 } else { 2 },
+                })
             })
             .ok()
             .flatten();
-        let Some((title, detail)) = alert else {
-            return result;
-        };
-        let answer = ask(cx, title, detail, &["retry", "save_as", "cancel"]).await;
+        let Some(prompt) = alert else { return result };
+        let answer = prompt.ask(weak, cx).await.map(|(i, _)| i);
         let uncertain = weak
             .update_in(cx, |s, _, cx| {
                 let i = s.index(id)?;
@@ -420,9 +552,9 @@ pub(super) async fn save(
             .flatten()
             .ok_or(Error::Cancelled)?;
         op = match answer {
-            Some(0) if uncertain => Retry,
-            Some(0) if op == Auto => Save,
-            Some(0) => op,
+            Some(2) if uncertain => Retry,
+            Some(2) if op == Auto => Save,
+            Some(2) => op,
             Some(1) => As,
             _ => return result,
         };

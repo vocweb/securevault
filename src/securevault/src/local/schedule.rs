@@ -1,3 +1,4 @@
+use super::recovery::{encoding_name, path_units};
 use super::{Disk, Document, Error, Pane, Request, Stage, Target, Workspace};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -49,11 +50,19 @@ impl Pane {
         let revision = doc.revision;
         let previous = doc.draft.clone();
         let text = doc.text.clone();
+        let language = doc.language.clone();
+        let source = doc
+            .target
+            .as_ref()
+            .map(|t| std::path::absolute(&t.path))
+            .transpose()?;
         let mut bytes = serde_json::to_vec(&serde_json::json!({
             "version":1, "id":format!("{:032x}",self.id), "revision":revision,
-            "path":doc.target.as_ref().map(|t|t.path.as_os_str().as_encoded_bytes()),
-            "encoding":format!("{:?}",doc.encoding), "newline":format!("{:?}",doc.newline),
-            "language":doc.language, "baseline_len":baseline.as_ref().map_or(0,|b|b.len())
+            "path":source.as_deref().map(path_units),
+            "real_path":doc.target.as_ref().map(|t| path_units(&t.real)),
+            "text_len":text.len(), "baseline_len":baseline.as_ref().map_or(0,|b|b.len()),
+            "encoding":encoding_name(doc.encoding), "selected":doc.selected.map(encoding_name),
+            "newline":format!("{:?}",doc.newline), "language":language,
         }))
         .map_err(|_| Error::Encode)?;
         drop(doc);
@@ -71,10 +80,27 @@ impl Pane {
         {
             return Err(Error::Occupied);
         }
-        let published = target.publish(bytes.into(), checkpoint)?;
+        let bytes = std::sync::Arc::new(bytes);
+        let published = match target.publish(bytes.clone(), checkpoint) {
+            Ok(published) => published,
+            Err(error @ Error::AfterReplace(_, super::Check::Matches)) => {
+                // 遅いエラーでも交換済みなら、破棄や再試行は新しい下書きを対象にする。
+                // Nếu đã thay tệp rồi mới báo lỗi, lần bỏ hoặc thử lại phải dùng đúng nháp mới.
+                if let Ok(actual) = Target::read(&path)
+                    && actual.bytes.as_ref() == Some(&bytes)
+                    && actual.real == directory.canonicalize()?.join(path.file_name().unwrap())
+                {
+                    let mut doc = self.doc();
+                    doc.draft = Some(actual);
+                    doc.snapshot_revision = None;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let mut doc = self.doc();
         doc.draft = Some(published);
-        doc.snapshot_revision = Some(revision);
+        doc.snapshot_revision = (doc.language == language).then_some(revision);
         Ok(())
     }
 }
@@ -128,7 +154,6 @@ impl Workspace {
         mut choose: impl FnMut(&Pane) -> Request<'a>,
     ) -> Vec<(usize, Error)> {
         let mut seen = HashSet::new();
-        let mut failures = Vec::new();
         for (index, pane) in ordered.iter().enumerate() {
             if !seen.insert(pane.id) || !pane.dirty() {
                 continue;
@@ -139,14 +164,10 @@ impl Workspace {
                 Request::Save
             };
             if let Err(error) = self.save(pane, request) {
-                let stop = error == Error::Cancelled;
-                failures.push((index, error));
-                if stop {
-                    break;
-                }
+                return vec![(index, error)];
             }
         }
-        failures
+        Vec::new()
     }
 
     pub fn close<'a>(

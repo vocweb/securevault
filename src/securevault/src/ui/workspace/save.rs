@@ -2,6 +2,11 @@ use super::*;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use securevault::local::{self, Encoding, Error, Request, Target};
 use std::{
+    cell::Cell,
+    rc::Rc,
+    task::{Poll, Waker},
+};
+use std::{
     path::Path,
     sync::{
         Arc,
@@ -9,10 +14,35 @@ use std::{
     },
     time::{Duration, Instant},
 };
+fn completion<T: 'static>() -> (impl Fn(T) + 'static, impl Future<Output = T> + 'static) {
+    let value = Rc::new(Cell::new(None));
+    let waker = Rc::new(Cell::new(None::<Waker>));
+    let (result, waiting) = (value.clone(), waker.clone());
+    (
+        move |v| {
+            value.set(Some(v));
+            if let Some(w) = waker.take() {
+                w.wake();
+            }
+        },
+        std::future::poll_fn(move |cx| {
+            if let Some(v) = result.take() {
+                Poll::Ready(v)
+            } else {
+                waiting.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        }),
+    )
+}
 mod batch;
+mod dialog;
 #[cfg(target_os = "macos")]
 mod macos;
+mod recovery;
 pub(super) use batch::Closing;
+pub(super) use dialog::{Body, Kind, Prompt};
+pub(super) use dialog::{Notice, Pending};
 mod transaction;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,6 +91,11 @@ impl Default for Binding {
     }
 }
 impl Binding {
+    pub(super) fn untitled(settings: &securevault::settings::EditorSettings) -> Self {
+        let mut store = local::Workspace::default();
+        let file = store.new_with_format(settings);
+        Self::new(store, file)
+    }
     fn new(store: local::Workspace, file: local::Pane) -> Self {
         let mut binding = Self {
             store,
@@ -169,7 +204,7 @@ impl Document {
             .file
             .edit_at(&editor.snapshot().to_string(), first);
     }
-    fn reflect(&mut self, reload: bool, w: &mut Window, cx: &mut Context<Workspace>) {
+    pub(super) fn reflect(&mut self, reload: bool, w: &mut Window, cx: &mut Context<Workspace>) {
         let file = &self.binding.file;
         self.alert.disk = match file.disk() {
             d @ (Disk::Conflict | Disk::Deleted) => Some(d),
@@ -189,7 +224,7 @@ impl Document {
             self.path = path;
             if let Some(path) = &self.path {
                 (self.kind, self.token) = file_type(&path.to_string_lossy());
-                self.binding.file.set_language(self.token.to_owned());
+                self.refresh_syntax(cx);
             }
             self.binding.watch();
         }
@@ -208,7 +243,7 @@ impl Document {
     }
 }
 impl Workspace {
-    fn index(&self, id: EntityId) -> Option<usize> {
+    pub(super) fn index(&self, id: EntityId) -> Option<usize> {
         self.docs.iter().position(|d| d.editor.entity_id() == id)
     }
     pub(super) fn start_monitor(w: &Window, cx: &mut Context<Self>) {
@@ -224,6 +259,7 @@ impl Workspace {
         .detach();
     }
     fn monitor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_tree(w, cx);
         if self
             .reloaded
             .as_ref()
@@ -272,20 +308,27 @@ impl Workspace {
                             if result.is_err() {
                                 b.retry_draft_at = now + 5;
                             }
-                            let report = result.is_err() && !b.draft_failed;
-                            b.draft_failed = result.is_err();
+                            let report =
+                                result.is_err() && !s.docs.iter().any(|d| d.binding.draft_failed);
+                            s.docs[i].binding.draft_failed = result.is_err();
                             report.then(|| {
-                                (
-                                    tr(cx, "p04_draft_failed")
-                                        .replace("{fileName}", &s.display_name(i, cx)),
-                                    tr(cx, "p04_draft_detail").to_owned(),
+                                let n = s.docs.iter().filter(|d| d.needs_save(cx)).count();
+                                let key = if n == 1 {
+                                    "ad_draft_m_one"
+                                } else {
+                                    "ad_draft_m_other"
+                                };
+                                Prompt::ok(
+                                    tr(cx, "ad_draft_t").into(),
+                                    tr(cx, key).replace("{n}", &n.to_string()),
+                                    Kind::Warning,
                                 )
                             })
                         })
                         .ok()
                         .flatten();
-                    if let Some((title, detail)) = notice {
-                        transaction::ask(cx, title, detail, &["p04_btn_ok"]).await;
+                    if let Some(prompt) = notice {
+                        prompt.ask(&weak, cx).await;
                     }
                 })
                 .detach();
@@ -337,6 +380,7 @@ impl Workspace {
                 })
                 .detach();
             } else if !self.batch
+                && !self.files.busy
                 && prefs(cx).autosave
                 && b.changed
                     .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
@@ -348,6 +392,9 @@ impl Workspace {
         }
     }
     pub(super) fn run_save(&mut self, op: Operation, w: &mut Window, cx: &mut Context<Self>) {
+        if self.search_selected(self.focused) || self.files.busy {
+            return;
+        }
         if !self.batch {
             self.begin(self.docs[self.current().doc].editor.entity_id(), op, w, cx);
         }
@@ -364,42 +411,89 @@ impl Workspace {
 }
 
 pub(super) async fn pick_encoding(
+    weak: &WeakEntity<Workspace>,
     cx: &mut AsyncWindowContext,
+    name: &str,
     encoding: Encoding,
 ) -> Option<Encoding> {
-    #[cfg(target_os = "macos")]
-    return cx
-        .update(|w, cx| macos::encoding(w, cx, encoding))
-        .ok()??
-        .await;
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let catalog = Encoding::CATALOG;
-        let index = cx
-            .update(|w, cx| {
-                let mut options = vec![PromptButton::cancel(tr(cx, "cancel"))];
-                options.extend(
-                    catalog
-                        .iter()
-                        .map(|e| PromptButton::Other(e.label().into())),
-                );
-                w.prompt(
-                    PromptLevel::Info,
-                    tr(cx, "mi_reopen_enc"),
-                    Some(encoding.label()),
-                    &options,
-                    cx,
-                )
-            })
-            .ok()?
-            .await
-            .ok()?;
-        catalog.get(index.checked_sub(1)?).copied()
+    use securevault::local::Encoding::*;
+    static CHOICES: std::sync::LazyLock<Vec<Encoding>> = std::sync::LazyLock::new(|| {
+        let first = [Utf8, Utf16Le, Utf16Be, Latin1];
+        first
+            .into_iter()
+            .chain(
+                Encoding::CATALOG
+                    .iter()
+                    .copied()
+                    .filter(|e| !first.contains(e)),
+            )
+            .collect()
+    });
+    static LABELS: LazyLock<Vec<&str>> =
+        LazyLock::new(|| CHOICES.iter().map(|e| e.label()).collect());
+    let current = encoding;
+    let label = if current == Utf8Bom {
+        Utf8.label()
+    } else {
+        current.label()
+    };
+    let index = CHOICES.iter().position(|e| e.label() == label).unwrap_or(0);
+    let prompt = cx
+        .update(|_, cx| Prompt {
+            title: tr(cx, "ad_enc_t").replace("{fileName}", name),
+            message: tr(cx, "ad_enc_m").into(),
+            kind: Kind::Picker,
+            body: Body::Choices(&LABELS, index, "ad_enc_bom"),
+            buttons: &["cancel", "ad_btn_reopen"],
+            first: 1,
+        })
+        .ok()?;
+    let (choice, selection) = prompt.ask(weak, cx).await?;
+    if choice == 1 {
+        Some(CHOICES[selection?])
+    } else {
+        None
     }
 }
 
 impl Workspace {
+    pub(super) fn choose_syntax(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.batch || self.docs.iter().any(|doc| doc.alert.pending) {
+            return;
+        }
+        let i = self.current().doc;
+        let name = self.display_name(i, cx);
+        let doc = &mut self.docs[i];
+        let id = doc.editor.entity_id();
+        let current = doc.syntax_index();
+        let prompt = Prompt {
+            title: tr(cx, "syntax_title").replace("{fileName}", &name),
+            message: tr(cx, "syntax_message").into(),
+            kind: Kind::Picker,
+            body: Body::Choices(syntax_labels(cx), current, "syntax_hint"),
+            buttons: &["cancel", "p04_btn_ok"],
+            first: 1,
+        };
+        doc.alert.pending = true;
+        cx.spawn_in(w, async move |weak, cx| {
+            let answer = prompt.ask(&weak, cx).await;
+            let _ = weak.update_in(cx, |s, w, cx| {
+                let Some(i) = s.index(id) else { return };
+                let doc = &mut s.docs[i];
+                doc.alert.pending = false;
+                if let Some((1, Some(index))) = answer {
+                    doc.syntax_override = Some(SYNTAX_NAMES[index]);
+                    doc.refresh_syntax(cx);
+                    if doc.syntax() != "markdown" && s.layout == Layout::Preview(id) {
+                        s.toggle(Layout::Preview(id), w, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn choose_encoding(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let i = self.current().doc;
         let d = &mut self.docs[i];
@@ -411,20 +505,21 @@ impl Workspace {
         let dirty = d.needs_save(cx);
         let encoding = d.binding.file.encoding();
         d.alert.pending = true;
+        let name = self.display_name(i, cx);
         cx.spawn_in(w, async move |weak, cx| {
             let selected = if dirty {
-                let labels = cx.update(|_, cx| {
-                    (
-                        tr(cx, "mi_reopen_enc").to_string(),
-                        tr(cx, "p04_save_first").to_string(),
+                if let Ok(prompt) = cx.update(|_, cx| {
+                    Prompt::ok(
+                        tr(cx, "p04_save_first_t").replace("{fileName}", &name),
+                        tr(cx, "p04_save_first").into(),
+                        Kind::Warning,
                     )
-                });
-                if let Ok((title, detail)) = labels {
-                    transaction::ask(cx, title, detail, &["p04_btn_ok"]).await;
+                }) {
+                    prompt.ask(&weak, cx).await;
                 }
                 None
             } else {
-                pick_encoding(cx, encoding).await
+                pick_encoding(&weak, cx, &name, encoding).await
             };
             let job = weak
                 .update_in(cx, |s, _, cx| {
@@ -456,19 +551,33 @@ impl Workspace {
                     d.binding.store = store;
                     d.alert.busy = None;
                     d.reflect(result.is_ok() && !d.binding.file.dirty(), w, cx);
-                    if result.is_err() {
-                        Some((
-                            tr(cx, "open_failed").to_string(),
-                            tr(cx, "open_invalid_text").to_string(),
-                        ))
-                    } else {
-                        None
+                    let error = result.err()?;
+                    match error {
+                        // UTF-16 のゼロバイトは別の文字コードではバイナリと判定される。
+                        // Byte 0 của UTF-16 có thể bị coi là nhị phân khi chọn bảng mã khác.
+                        Error::Decode | Error::Binary => (),
+                        Error::Cancelled | Error::Dirty => return None,
+                        _ => {
+                            let issue = open::OpenIssue::read(d.path.clone()?);
+                            s.open_error(s.generation, issue, w, cx);
+                            return None;
+                        }
                     }
+                    let enc = selected?.label();
+                    Some(Prompt::ok(
+                        tr(cx, "ad_dec_t")
+                            .replace("{enc}", enc)
+                            .replace("{fileName}", &name),
+                        tr(cx, "ad_dec_m")
+                            .replace("{enc}", enc)
+                            .replace("{old}", encoding.label()),
+                        Kind::Error,
+                    ))
                 })
                 .ok()
                 .flatten();
-            if let Some((title, detail)) = message {
-                transaction::ask(cx, title, detail, &["p04_btn_ok"]).await;
+            if let Some(prompt) = message {
+                prompt.ask(&weak, cx).await;
             }
         })
         .detach();
