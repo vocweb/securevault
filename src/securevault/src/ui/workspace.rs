@@ -1024,6 +1024,8 @@ impl Workspace {
             .line_height(px(13.))
             .whitespace_nowrap()
             .text_color(p.color("muted_foreground"))
+            .child(env!("CARGO_PKG_VERSION"))
+            .child(separator())
             .child(tr(cx, autosave).replace("{fileName}", &self.display_name(tab.doc, cx)))
             .children(self.navigation.status(cx))
             .when_some(self.reloaded.as_ref(), |d, (file, _)| {
