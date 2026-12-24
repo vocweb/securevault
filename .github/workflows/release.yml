@@ -79,7 +79,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$TAG" --json isDraft,targetCommitish | jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
-          gh release upload "$TAG" target/dist/SecureVault-*
+          gh release upload "$TAG" target/dist/SecureVault-* --clobber
 
   checksums:
     needs: [draft, package]
@@ -94,8 +94,13 @@ jobs:
       - name: Verify the three downloads and attach SHA256SUMS
         run: |
           set -euo pipefail
-          gh release view "$TAG" --json isDraft,targetCommitish,assets | jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha and (.assets | length == 3)'
-          gh release download "$TAG" --pattern 'SecureVault-*'
+          gh release view "$TAG" --json isDraft,targetCommitish,assets | jq -e --arg sha "$GITHUB_SHA" --arg v "${TAG#v}" '
+            .isDraft
+            and .targetCommitish == $sha
+            and ([.assets[].name | select(startswith("SecureVault-"))] | sort)
+              == (["linux-x64.AppImage", "macos-arm64.dmg", "windows-x64.zip"] | map("SecureVault-\($v)-\(.)") | sort)
+          '
+          gh release download "$TAG" --pattern 'SecureVault-*' --clobber
           sha256sum SecureVault-"${TAG#v}"-{linux-x64.AppImage,macos-arm64.dmg,windows-x64.zip} > SHA256SUMS
           sha256sum -c SHA256SUMS
-          gh release upload "$TAG" SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber
