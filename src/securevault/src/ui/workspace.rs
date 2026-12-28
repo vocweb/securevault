@@ -58,6 +58,9 @@ struct Document {
     whitespace: bool,
     selection_only: bool,
     pinned: bool,
+    settings: securevault::settings::EditorSettings,
+    settings_root: Option<PathBuf>,
+    settings_warnings: Vec<securevault::settings::Warning>,
 }
 
 fn file_type(name: &str) -> (&'static str, &'static str) {
@@ -116,12 +119,54 @@ impl Document {
         SYNTAX_NAMES.iter().position(|&s| s == name).unwrap_or(0)
     }
 
-    fn refresh_syntax(&self, cx: &mut Context<Workspace>) {
+    fn refresh_syntax(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
         let language = self.syntax();
-        self.binding.file.set_language(language.to_owned());
-        for pane in self.editor.read(cx).panes() {
-            pane.update(cx, |state, cx| state.set_highlighter(language, cx));
+        self.binding
+            .file
+            .set_language(self.syntax_override.unwrap_or("").to_owned());
+        self.refresh_settings(w, cx);
+        self.editor.update(cx, |editor, cx| {
+            for (_, pane) in editor.views() {
+                pane.update(cx, |state, cx| state.set_highlighter(language, cx));
+            }
+        });
+    }
+
+    fn refresh_settings(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
+        let user = config_file().map(|p| p.with_file_name("settings.json"));
+        let result = self.binding.file.resolve_settings(
+            user.as_deref(),
+            self.settings_root.as_deref(),
+            self.path.as_deref().unwrap_or(std::path::Path::new("")),
+            self.syntax(),
+        );
+        let resolution = match result {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                self.settings_warnings = vec![securevault::settings::Warning {
+                    path: self.path.clone().unwrap_or_default(),
+                    detail: format!("{error:?}"),
+                }];
+                return;
+            }
+        };
+        self.settings_warnings = resolution.warnings;
+        let next = resolution.editor;
+        if self.settings.wrap != next.wrap || self.settings.wrap_override != next.wrap_override {
+            self.wrap = next.wrap;
         }
+        if (self.settings.whitespace, self.settings.selection_only)
+            != (next.whitespace, next.selection_only)
+        {
+            self.whitespace = next.whitespace;
+            self.selection_only = next.selection_only;
+        }
+        self.settings = next;
+        self.editor.update(cx, |editor, cx| {
+            for (_, pane) in editor.views() {
+                pane.update(cx, |state, cx| self.apply_controls(state, w, cx));
+            }
+        });
     }
 
     fn name(&self, cx: &App) -> String {
@@ -173,9 +218,53 @@ pub struct Workspace {
     deferred_opens: Vec<open::Continuation>,
     deferred_focus: Option<EntityId>,
     pending_notices: std::collections::VecDeque<save::Pending>,
+    settings_reported: std::collections::HashSet<(PathBuf, String)>,
+    settings_revision: u64,
 }
 
 impl Workspace {
+    fn settings_root(&self, path: Option<&std::path::Path>) -> Option<PathBuf> {
+        let path = path?;
+        self.tree
+            .roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .cloned()
+    }
+
+    fn refresh_document_settings(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let root = self.settings_root(self.docs[index].path.as_deref());
+        let doc = &mut self.docs[index];
+        doc.settings_root = root;
+        doc.refresh_settings(w, cx);
+    }
+
+    fn refresh_saved_settings(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let user = config_file().map(|p| p.with_file_name("settings.json"));
+        let configuration = self.docs[index].path.as_deref().is_some_and(|path| {
+            Some(path) == user.as_deref()
+                || path.file_name().is_some_and(|name| name == ".editorconfig")
+                || path.ends_with(".securevault/settings.json")
+        });
+        if !configuration {
+            self.refresh_document_settings(index, w, cx);
+            return;
+        }
+        let warnings = match reload_editor_preferences(cx) {
+            Ok(warnings) => warnings,
+            Err(error) => vec![securevault::settings::Warning {
+                path: user.unwrap_or_default(),
+                detail: format!("{error:?}"),
+            }],
+        };
+        self.settings_revision = prefs(cx).settings_revision;
+        for index in 0..self.docs.len() {
+            self.refresh_document_settings(index, w, cx);
+        }
+        self.docs[index].settings_warnings.extend(warnings);
+    }
+
     fn banner_action(
         &mut self,
         pane: usize,
@@ -236,6 +325,8 @@ impl Workspace {
             deferred_opens: Vec::new(),
             deferred_focus: None,
             pending_notices: Default::default(),
+            settings_reported: Default::default(),
+            settings_revision: prefs(cx).settings_revision,
         };
         if let Some(folder) = folder {
             this.expand(folder, true, window, cx);
@@ -317,34 +408,19 @@ impl Workspace {
             cx.refresh_windows();
         })
         .detach();
-        let mut settings = prefs(cx).editor.clone();
         cx.observe_global_in::<Preferences>(window, move |this, w, cx| {
             let appearance = prefs(cx).appearance.clone();
             let palette = appearance.palette(prefs(cx).dark);
-            let next = &prefs(cx).editor;
-            let changed = *next != settings;
-            let old = std::mem::replace(&mut settings, next.clone());
-            for doc in &mut this.docs {
+            let changed = this.settings_revision != prefs(cx).settings_revision;
+            this.settings_revision = prefs(cx).settings_revision;
+            for index in 0..this.docs.len() {
                 if changed {
-                    if old.wrap_override != settings.wrap_override {
-                        doc.wrap = settings
-                            .wrap_override
-                            .unwrap_or(matches!(doc.syntax(), "markdown" | "plaintext"));
-                    }
-                    if (old.whitespace, old.selection_only)
-                        != (settings.whitespace, settings.selection_only)
-                    {
-                        doc.whitespace = settings.whitespace;
-                        doc.selection_only = settings.selection_only;
-                    }
-                    doc.editor.update(cx, |editor, cx| {
-                        for (_, pane) in editor.views() {
-                            pane.update(cx, |s, cx| doc.apply_controls(s, w, cx));
-                        }
-                    });
+                    this.refresh_document_settings(index, w, cx);
                 }
+                let doc = &this.docs[index];
                 doc.editor.update(cx, |s, cx| s.apply_palette(palette, cx));
             }
+            this.show_settings_warnings(w, cx);
             cx.notify();
         })
         .detach();
@@ -421,25 +497,30 @@ impl Workspace {
             .as_ref()
             .map(|p| file_type(&p.to_string_lossy()))
             .unwrap_or(("FilePen", "muted_foreground"));
-        let settings = &prefs(cx).editor;
         let binding = if path.is_none() && !binding.file.dirty() {
-            save::Binding::untitled(settings)
+            save::Binding::untitled(&prefs(cx).editor)
         } else {
             binding
         };
+        binding
+            .file
+            .set_settings_store(prefs(cx).settings_store.clone());
+        let settings_root = self.settings_root(path.as_deref());
+        let language = securevault::appearance::syntax_language(path.as_deref());
+        let settings = securevault::settings::EditorSettings::defaults(language);
         let eol = if binding.file.newline() == securevault::local::Newline::CrLf {
             "crlf"
         } else {
             "lf"
         };
-        let wrap = settings.wrap_override.unwrap_or(matches!(
-            securevault::appearance::syntax_language(path.as_deref()),
-            "markdown" | "plaintext"
-        ));
-        binding
-            .file
-            .set_language(securevault::appearance::syntax_language(path.as_deref()).into());
+        let wrap = settings.wrap;
+        // Editorの生成自体がフォーカスを移すため、表示中モーダルの対象を保持する。
+        // Constructor editor tự chuyển focus, nên giữ lại đích của hộp đang mở.
+        let modal_focus = self.modal_open().then(|| w.focused(cx)).flatten();
         let editor = cx.new(|cx| SplitEditor::single(text, w, cx));
+        if let Some(focus) = modal_focus {
+            w.focus(&focus, cx);
+        }
         let appearance = prefs(cx).appearance.clone();
         let palette = appearance.palette(prefs(cx).dark);
         editor.update(cx, |doc, cx| {
@@ -485,8 +566,11 @@ impl Workspace {
             token,
             eol,
             wrap,
-            whitespace: prefs(cx).editor.whitespace,
-            selection_only: prefs(cx).editor.selection_only,
+            whitespace: settings.whitespace,
+            selection_only: settings.selection_only,
+            settings,
+            settings_root,
+            settings_warnings: Vec::new(),
             pinned: false,
         });
         self.activate(self.docs.len() - 1, self.focused, preview, w, cx);

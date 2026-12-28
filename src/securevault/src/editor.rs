@@ -43,9 +43,30 @@ impl FileId {
         Self(Some((meta.dev(), meta.ino())))
     }
 
-    #[cfg(not(unix))]
-    pub fn from_metadata(_: &std::fs::Metadata) -> Self {
-        Self::default()
+    pub fn from_file(file: &std::fs::File) -> io::Result<Self> {
+        #[cfg(unix)]
+        let id = Self::from_metadata(&file.metadata()?);
+        #[cfg(windows)]
+        let id = Self(Some(handle_id(file)?));
+        Ok(id)
+    }
+
+    pub fn from_path(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self::from_metadata(&path.metadata()?))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // 読み取り権限やファイル名ではなく、ディレクトリを含む実体の識別子を取得する。
+            // Lấy định danh thực kể cả thư mục, không phụ thuộc quyền đọc nội dung hoặc tên.
+            let file = std::fs::OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(0x0200_0000)
+                .open(path)?;
+            Self::from_file(&file)
+        }
     }
 
     pub fn matches(self, original: Option<&Path>, path: &Path, candidate: Self) -> bool {
@@ -57,9 +78,7 @@ impl FileId {
         original == path
             || (self.0.is_some()
                 && self == candidate
-                && original
-                    .metadata()
-                    .is_ok_and(|meta| Self::from_metadata(&meta) == self))
+                && Self::from_path(original).is_ok_and(|id| id == self))
     }
 }
 
@@ -140,7 +159,7 @@ impl<T> Tabs<T> {
         load: impl FnOnce(&Path) -> io::Result<T>,
     ) -> io::Result<ViewId> {
         let path = path.canonicalize()?;
-        let id = FileId::from_metadata(&path.metadata()?);
+        let id = FileId::from_path(&path)?;
         let index = self
             .documents
             .iter()

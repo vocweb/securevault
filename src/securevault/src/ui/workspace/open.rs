@@ -287,7 +287,10 @@ impl Workspace {
                 && let Some((&p, j)) = self
                     .panes
                     .iter()
-                    .find_map(|(p, pane)| pane.tabs.iter().position(|t| t.doc == i).map(|j| (p, j)))
+                    .filter_map(|(p, pane)| {
+                        pane.tabs.iter().position(|t| t.doc == i).map(|j| (p, j))
+                    })
+                    .min_by_key(|(p, _)| **p != self.focused)
             {
                 self.focused = p;
                 self.panes.get_mut(&p).unwrap().select(j);
@@ -382,7 +385,8 @@ impl Workspace {
                     .spawn(async move {
                         let resolved = path.canonicalize().and_then(|canonical| {
                             let meta = canonical.metadata()?;
-                            Ok((canonical, meta.is_dir(), FileId::from_metadata(&meta)))
+                            let id = FileId::from_path(&canonical)?;
+                            Ok((canonical, meta.is_dir(), id))
                         });
                         resolved.map_err(|_| path)
                     })

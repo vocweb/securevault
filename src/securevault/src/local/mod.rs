@@ -90,10 +90,16 @@ struct Document {
     closed: bool,
     saving: bool,
     language: String,
+    settings: Arc<Mutex<crate::settings::SettingsStore>>,
 }
 
 impl Document {
-    fn new(target: Option<Target>, text: Arc<str>, encoding: Encoding) -> Self {
+    fn new(
+        target: Option<Target>,
+        text: Arc<str>,
+        encoding: Encoding,
+        settings: Arc<Mutex<crate::settings::SettingsStore>>,
+    ) -> Self {
         let newline = if cfg!(windows) && target.is_none() {
             Newline::CrLf
         } else {
@@ -117,16 +123,21 @@ impl Document {
             closed: false,
             saving: false,
             language: String::new(),
+            settings,
         }
     }
 
-    fn load(target: Target, selected: Option<Encoding>) -> Result<Self, Error> {
+    fn load(
+        target: Target,
+        selected: Option<Encoding>,
+        settings: Arc<Mutex<crate::settings::SettingsStore>>,
+    ) -> Result<Self, Error> {
         let bytes = target
             .bytes
             .as_ref()
             .ok_or(Error::Io(ErrorKind::NotFound))?;
         let (encoding, text) = Encoding::decode(bytes, selected)?;
-        let mut doc = Self::new(Some(target), text.into(), encoding);
+        let mut doc = Self::new(Some(target), text.into(), encoding, settings);
         doc.selected = selected;
         Ok(doc)
     }
@@ -175,6 +186,24 @@ impl Pane {
     fn doc(&self) -> std::sync::MutexGuard<'_, Document> {
         self.state.lock().unwrap()
     }
+    pub fn resolve_settings(
+        &self,
+        user: Option<&Path>,
+        root: Option<&Path>,
+        path: &Path,
+        language: &str,
+    ) -> Result<crate::settings::Resolution, Error> {
+        let settings = self.doc().settings.clone();
+        settings
+            .lock()
+            .unwrap()
+            .resolve(user, root, path, language, None)
+    }
+
+    pub fn set_settings_store(&self, settings: Arc<Mutex<crate::settings::SettingsStore>>) {
+        self.doc().settings = settings;
+    }
+
     pub fn edit(&self, text: &str) {
         self.edit_at(text, self.origin.elapsed().as_secs());
     }
@@ -263,7 +292,7 @@ impl Pane {
             return Ok(());
         };
         let real = path.canonicalize()?;
-        if FileId::from_metadata(&real.metadata()?) != target.id {
+        if FileId::from_path(&real)? != target.id {
             return Err(Error::Blocked(Disk::Conflict));
         }
         // 外部変更を保存済みとみなさないよう、移動前の内容を比較基準に残す。
@@ -359,22 +388,38 @@ pub struct SaveJob {
 }
 
 impl SaveJob {
-    pub fn run_for_editor(mut self, root: Option<&Path>, user: Option<&Path>) -> Result<(), Error> {
+    pub fn run_for_editor(
+        mut self,
+        root: Option<&Path>,
+        user: Option<&Path>,
+    ) -> Result<Vec<crate::settings::Warning>, Error> {
         if self.original.is_some() {
-            return self.run(|_| Ok(()));
+            return self.run(|_| Ok(())).map(|()| Vec::new());
         }
-        let result = policy::apply(
-            &self.target.path,
-            root,
+        let document = self.pane.doc();
+        let language = if document.language.is_empty() {
+            crate::appearance::syntax_language(Some(&self.target.path))
+        } else {
+            &document.language
+        };
+        let result = document.settings.lock().unwrap().resolve(
             user,
-            &mut self.text,
-            &mut self.newline,
+            root,
+            &self.target.path,
+            language,
+            None,
         );
-        if let Err(error) = result {
-            self.pane.doc().saving = false;
-            return Err(error);
-        }
-        self.run(|_| Ok(()))
+        drop(document);
+        let resolution = match result {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                self.pane.doc().saving = false;
+                return Err(error);
+            }
+        };
+        policy::apply(&resolution.editor, &mut self.text, &mut self.newline);
+        self.run(|_| Ok(()))?;
+        Ok(resolution.warnings)
     }
 
     pub fn run(self, checkpoint: impl FnMut(Stage) -> io::Result<()>) -> Result<(), Error> {
@@ -413,6 +458,7 @@ pub struct Workspace {
     documents: Vec<Pane>,
     autosave: bool,
     origin: Instant,
+    settings: Arc<Mutex<crate::settings::SettingsStore>>,
 }
 
 impl Default for Workspace {
@@ -421,6 +467,7 @@ impl Default for Workspace {
             documents: Vec::new(),
             autosave: false,
             origin: Instant::now(),
+            settings: Arc::default(),
         }
     }
 }
@@ -451,11 +498,7 @@ impl Workspace {
     }
 
     fn owner(&self, target: &Target) -> Option<&Pane> {
-        let id = |path: &Path| {
-            path.metadata()
-                .map(|m| FileId::from_metadata(&m))
-                .unwrap_or_default()
-        };
+        let id = |path: &Path| FileId::from_path(path).unwrap_or_default();
         let candidate = id(&target.real);
         self.documents.iter().find(|pane| {
             pane.doc().target.as_ref().is_some_and(|open| {
@@ -466,7 +509,12 @@ impl Workspace {
     }
 
     pub fn new_text(&mut self) -> Pane {
-        self.attach(Document::new(None, Arc::from(""), Encoding::Utf8))
+        self.attach(Document::new(
+            None,
+            Arc::from(""),
+            Encoding::Utf8,
+            self.settings.clone(),
+        ))
     }
     pub fn open(&mut self, path: &Path) -> Result<Pane, Error> {
         self.open_with(path, None)
@@ -483,7 +531,7 @@ impl Workspace {
         if let Some(owner) = self.owner(&target) {
             return Ok(owner.clone());
         }
-        Ok(self.attach(Document::load(target, selected)?))
+        Ok(self.attach(Document::load(target, selected, self.settings.clone())?))
     }
 
     pub fn detach(&mut self, pane: &Pane) -> Result<(), Error> {
@@ -713,7 +761,8 @@ impl Workspace {
             pane.mark_disk(&mut pane.doc(), Disk::Deleted);
             return Err(Error::Blocked(Disk::Deleted));
         }
-        let mut next = Document::load(target, encoding)?;
+        let settings = pane.doc().settings.clone();
+        let mut next = Document::load(target, encoding, settings)?;
         let _writer = pane.draft_writer.lock().unwrap();
         let mut doc = pane.doc();
         if doc.closed {

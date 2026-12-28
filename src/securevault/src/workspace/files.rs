@@ -209,11 +209,11 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn of(meta: &fs::Metadata) -> io::Result<Self> {
+    fn of(meta: &fs::Metadata, id: FileId) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
-            id: FileId::from_metadata(meta),
+            id,
             kind: Kind::of(meta)?,
             len: meta.len(),
             modified: meta.modified()?,
@@ -223,7 +223,7 @@ impl Stamp {
     }
 
     fn read(path: &Path) -> io::Result<Self> {
-        Self::of(&path.symlink_metadata()?)
+        Self::of(&path.symlink_metadata()?, FileId::from_path(path)?)
     }
 
     fn verify(self, path: &Path) -> io::Result<()> {

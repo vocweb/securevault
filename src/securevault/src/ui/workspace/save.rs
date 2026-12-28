@@ -224,7 +224,7 @@ impl Document {
             self.path = path;
             if let Some(path) = &self.path {
                 (self.kind, self.token) = file_type(&path.to_string_lossy());
-                self.refresh_syntax(cx);
+                self.refresh_syntax(w, cx);
             }
             self.binding.watch();
         }
@@ -243,6 +243,30 @@ impl Document {
     }
 }
 impl Workspace {
+    pub(super) fn show_settings_warnings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let current: std::collections::HashSet<_> = self
+            .docs
+            .iter()
+            .flat_map(|doc| &doc.settings_warnings)
+            .map(|warning| (warning.path.clone(), warning.detail.clone()))
+            .collect();
+        for (path, detail) in current.difference(&self.settings_reported) {
+            let prompt = Prompt {
+                body: Body::Path("ad_location", path.clone()),
+                ..Prompt::ok(
+                    tr(cx, "settings").into(),
+                    tr(cx, "settings_invalid").replace("{detail}", detail),
+                    Kind::Error,
+                )
+            };
+            cx.spawn_in(w, async move |weak, cx| {
+                prompt.ask(&weak, cx).await;
+            })
+            .detach();
+        }
+        self.settings_reported = current;
+    }
+
     pub(super) fn index(&self, id: EntityId) -> Option<usize> {
         self.docs.iter().position(|d| d.editor.entity_id() == id)
     }
@@ -312,6 +336,14 @@ impl Workspace {
                                 result.is_err() && !s.docs.iter().any(|d| d.binding.draft_failed);
                             s.docs[i].binding.draft_failed = result.is_err();
                             report.then(|| {
+                                if !s.docs[i].needs_save(cx) {
+                                    return Prompt::ok(
+                                        tr(cx, "ad_draft_disc_t")
+                                            .replace("{fileName}", &s.display_name(i, cx)),
+                                        tr(cx, "ad_draft_disc_m").into(),
+                                        Kind::Warning,
+                                    );
+                                }
                                 let n = s.docs.iter().filter(|d| d.needs_save(cx)).count();
                                 let key = if n == 1 {
                                     "ad_draft_m_one"
@@ -483,11 +515,12 @@ impl Workspace {
                 doc.alert.pending = false;
                 if let Some((1, Some(index))) = answer {
                     doc.syntax_override = Some(SYNTAX_NAMES[index]);
-                    doc.refresh_syntax(cx);
+                    doc.refresh_syntax(w, cx);
                     if doc.syntax() != "markdown" && s.layout == Layout::Preview(id) {
                         s.toggle(Layout::Preview(id), w, cx);
                     }
                 }
+                s.show_settings_warnings(w, cx);
                 cx.notify();
             });
         })

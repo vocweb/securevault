@@ -312,38 +312,44 @@ async fn process(
             } else {
                 None
             };
-            if discard {
-                // 確認後に消えたタブがあっても、他の文書を先に閉じない。
-                // Kiểm tra đủ các tab sau xác nhận để không đóng trước tài liệu khác.
-                let targets = items
-                    .iter()
-                    .map(|item| {
-                        let owner = item.owner.upgrade()?;
-                        let i = owner.read(cx).index(item.id)?;
-                        Some((owner, i))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                let mut batch = targets
-                    .iter()
-                    .map(|(owner, i)| {
-                        owner.update(cx, |s, _| {
-                            let binding = &mut s.docs[*i].binding;
-                            (std::mem::take(&mut binding.store), binding.file.clone())
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                if let Err((failed, _)) = local::Workspace::discard_all(&mut batch) {
-                    for ((owner, i), (store, _)) in targets.into_iter().zip(batch) {
-                        owner.update(cx, |s, _| {
-                            let binding = &mut s.docs[i].binding;
-                            binding.store = store;
-                        });
+            // 元に戻して保存済みになった文書にも古い下書きがあるため、閉じる全件を確定する。
+            // Chốt mọi tài liệu sắp đóng vì bản đã Undo về sạch vẫn có thể còn nháp cũ.
+            let mut targets = Vec::new();
+            for owner in owners {
+                let owner = owner.upgrade()?;
+                let state = owner.read(cx);
+                for (index, doc) in state.docs.iter().enumerate() {
+                    if matches!(closing, Closing::Tab(_, id) if doc.editor.entity_id() != id) {
+                        continue;
                     }
-                    return Some(Err((
-                        tr(cx, "ad_draft_disc_t").replace("{fileName}", &items[failed].name),
-                        tr(cx, "ad_draft_disc_m").to_owned(),
-                    )));
+                    targets.push((owner.clone(), index, state.display_name(index, cx)));
                 }
+            }
+            let mut batch = targets
+                .iter()
+                .map(|(owner, i, _)| {
+                    owner.update(cx, |s, _| {
+                        let binding = &mut s.docs[*i].binding;
+                        (std::mem::take(&mut binding.store), binding.file.clone())
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let Err((failed, _)) = local::Workspace::discard_all(&mut batch) {
+                for ((owner, i, _), (store, _)) in targets.iter().zip(batch) {
+                    owner.update(cx, |s, _| {
+                        s.docs[*i].binding.store = store;
+                    });
+                }
+                let (owner, index, _) = &targets[failed];
+                owner.update(cx, |s, _| {
+                    let binding = &mut s.docs[*index].binding;
+                    binding.draft_failed = true;
+                    binding.retry_draft_at = binding.store.elapsed() + 5;
+                });
+                return Some(Err((
+                    tr(cx, "ad_draft_disc_t").replace("{fileName}", &targets[failed].2),
+                    tr(cx, "ad_draft_disc_m").to_owned(),
+                )));
             }
             if matches!(closing, Closing::Window | Closing::Quit) {
                 primary.read(cx).save_session(cx);

@@ -96,9 +96,7 @@ impl Settings {
     fn persist(&mut self, key: &str, value: serde_json::Value, cx: &mut Context<Self>) {
         let result = config_file()
             .and_then(|f| update_user(&f.with_file_name("settings.json"), key, value).ok());
-        if let Some(editor) = result {
-            cx.global_mut::<Preferences>().editor = editor;
-        } else {
+        if result.is_none() || reload_editor_preferences(cx).is_err() {
             self.error = Some((None, SettingsError::Save));
         }
         cx.notify();

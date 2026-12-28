@@ -61,7 +61,7 @@ impl Workspace {
                 else {
                     return;
                 };
-                match prompt.ask(&weak, cx).await {
+                match prompt.ask_with_default(0, &weak, cx).await {
                     Some((1, _)) => {
                         if cx
                             .background_spawn(async move { draft.discard() })
@@ -168,7 +168,7 @@ impl Workspace {
             .iter()
             .copied()
             .find(|&s| s == draft.language());
-        doc.refresh_syntax(cx);
+        doc.refresh_syntax(w, cx);
         doc.reflect(false, w, cx);
         let restored = self.docs.len() - 1;
         for (pane, tab) in views {
@@ -181,6 +181,7 @@ impl Workspace {
             group.select(tab);
             self.finish_tab(pane, added, w, cx);
         }
+        self.show_settings_warnings(w, cx);
         true
     }
 }

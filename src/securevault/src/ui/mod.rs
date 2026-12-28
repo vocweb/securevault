@@ -10,6 +10,8 @@ pub use workspace::Workspace;
 
 struct Preferences {
     editor: securevault::settings::EditorSettings,
+    settings_store: std::sync::Arc<std::sync::Mutex<securevault::settings::SettingsStore>>,
+    settings_revision: u64,
     autosave: bool,
     appearance: Appearance,
     file: Option<PathBuf>,
@@ -58,6 +60,23 @@ fn dark(mode: WindowAppearance) -> bool {
     matches!(mode, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
+fn reload_editor_preferences(
+    cx: &mut App,
+) -> Result<Vec<securevault::settings::Warning>, securevault::local::Error> {
+    let user = config_file().map(|p| p.with_file_name("settings.json"));
+    let resolution = prefs(cx).settings_store.lock().unwrap().resolve(
+        user.as_deref(),
+        None,
+        std::path::Path::new(""),
+        "",
+        None,
+    )?;
+    let prefs = cx.global_mut::<Preferences>();
+    prefs.editor = resolution.editor;
+    prefs.settings_revision += 1;
+    Ok(resolution.warnings)
+}
+
 pub fn init_preferences(cx: &mut App) {
     let mut file = config_file();
     let appearance = match file.as_deref().map(Appearance::load).transpose() {
@@ -70,19 +89,27 @@ pub fn init_preferences(cx: &mut App) {
     };
     let dark = dark(cx.window_appearance());
     appearance.palette(dark).apply(cx);
+    let settings_store = std::sync::Arc::new(std::sync::Mutex::new(
+        securevault::settings::SettingsStore::default(),
+    ));
+    let editor = settings_store
+        .lock()
+        .unwrap()
+        .resolve(
+            config_file()
+                .map(|p| p.with_file_name("settings.json"))
+                .as_deref(),
+            None,
+            std::path::Path::new(""),
+            "",
+            None,
+        )
+        .expect("no project configuration")
+        .editor;
     cx.set_global(Preferences {
-        editor: securevault::settings::SettingsStore::default()
-            .resolve(
-                config_file()
-                    .map(|p| p.with_file_name("settings.json"))
-                    .as_deref(),
-                None,
-                std::path::Path::new(""),
-                "",
-                None,
-            )
-            .expect("no project configuration")
-            .editor,
+        editor,
+        settings_store,
+        settings_revision: 0,
         autosave: config_file()
             .and_then(|f| {
                 securevault::local::Workspace::with_preferences(&f.with_file_name("autosave.json"))

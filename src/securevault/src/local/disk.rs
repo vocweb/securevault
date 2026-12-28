@@ -55,13 +55,13 @@ fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (a.ctime(), a.ctime_nsec()) != (b.ctime(), b.ctime_nsec()) {
+        if (a.ctime(), a.ctime_nsec()) != (b.ctime(), b.ctime_nsec())
+            || FileId::from_metadata(a) != FileId::from_metadata(b)
+        {
             return Ok(false);
         }
     }
-    Ok(FileId::from_metadata(a) == FileId::from_metadata(b)
-        && a.len() == b.len()
-        && a.modified()? == b.modified()?)
+    Ok(a.len() == b.len() && a.modified()? == b.modified()?)
 }
 
 pub fn read_stable(
@@ -98,7 +98,7 @@ pub fn read_stable(
                     continue;
                 }
             }
-            return Ok((bytes, FileId::from_metadata(&before)));
+            return Ok((bytes, FileId::from_file(&file)?));
         }
     }
     Err(ErrorKind::WouldBlock.into())
@@ -143,7 +143,7 @@ impl Target {
         if !meta.is_file() {
             return Err(Error::Io(ErrorKind::InvalidInput));
         }
-        if FileId::from_metadata(&meta) != id || meta.len() != bytes.len() as u64 {
+        if FileId::from_path(&real)? != id || meta.len() != bytes.len() as u64 {
             return Err(Error::Io(ErrorKind::WouldBlock));
         }
         Ok(Self {
@@ -241,7 +241,7 @@ impl Target {
             file.set_permissions(permissions)?;
         }
         file.sync_all()?;
-        let replacement_id = FileId::from_metadata(&file.metadata()?);
+        let replacement_id = FileId::from_file(&file)?;
         drop(file);
         checkpoint(Stage::BeforeReplace)?;
         if !self.exists() {
