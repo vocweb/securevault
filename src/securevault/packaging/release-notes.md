@@ -12,4 +12,6 @@ Compare the downloaded file's SHA-256 digest with its entry in `SHA256SUMS`. Use
 
 The source archives for this tag include the Cargo lockfile and packaging instructions in `.github/workflows/release.yml` and `src/securevault/packaging/`. SecureVault is licensed under GPL-3.0-or-later. The Linux package includes the [AppImage runtime](https://github.com/AppImage/type2-runtime/tree/20251108). See the license and third-party notices inside each package.
 
+`LICENSE.Tree-sitter-0.24.7` preserves the MIT notice for the generated SQL parser's bundled Tree-sitter headers. The Linux package also includes `LICENSE.libfuse` for the AppImage runtime's libfuse library.
+
 Please report issues at https://github.com/vocweb/securevault/issues with your OS, the steps you took and what happened. Remove personal paths and private text first.
