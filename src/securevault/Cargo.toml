@@ -39,3 +39,6 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSError", "NSFileManager", "NSString", "NSURL", "std"] }
 raw-window-handle = "=0.6.2"
+
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base-1.0.0" }
