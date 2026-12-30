@@ -1,0 +1,59 @@
+name: SecureVault CI
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: securevault-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: src/securevault
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libx11-xcb-dev libvulkan-dev libasound2-dev libssl-dev desktop-file-utils
+      - name: Prepare Metal toolchain
+        if: runner.os == 'macOS'
+        run: xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Check pinned toolchain and Rust targets
+        run: |
+          rustup show active-toolchain
+          rustc -Vv
+          cargo check --locked --bins --examples
+      - name: Test editor and updater contracts
+        run: |
+          cargo test --locked --lib --bins \
+            --test editor_io \
+            --test document_views \
+            --test update_protocol \
+            --test update_install \
+            --test update_lifecycle \
+            --test update_preferences \
+            --test update_probe \
+            --test update_release_cli \
+            --test update_view
+      - name: Test package inventory
+        if: runner.os != 'Windows'
+        run: python3 -B tests/update_packaging.py
