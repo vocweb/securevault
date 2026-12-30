@@ -6,6 +6,37 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder, *};
 
+pub fn switch(
+    id: &'static str,
+    label: SharedString,
+    on: bool,
+    disabled: bool,
+    p: &Palette,
+    change: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    gpui_kit::base::Switch::new(id)
+        .checked(on)
+        .disabled(disabled)
+        .accessibility_label(label)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .w(px(32.))
+        .h(px(18.))
+        .p(px(2.))
+        .rounded(px(9.))
+        .bg(p.color(if on { "primary" } else { "switch" }))
+        .when(on, |d| d.justify_end())
+        .child(
+            div()
+                .size(px(14.))
+                .rounded(px(7.))
+                .bg(p.color("primary_foreground"))
+                .shadow_sm(),
+        )
+        .on_change(move |on, _, w, cx| change(on, w, cx))
+}
+
 pub struct Files {
     pub autosave: bool,
     pub trim: bool,
@@ -92,23 +123,13 @@ pub fn section(
         let border = p.color("input");
         let subtle = p.color("muted_foreground");
         let control = match control {
-            Switch(on) => base
-                .role(Role::Switch)
-                .w(px(32.))
-                .h(px(18.))
-                .p(px(2.))
-                .rounded(px(9.))
-                .bg(p.color(if on { "primary" } else { "switch" }))
-                .when(on, |d| d.justify_end())
-                .child(
-                    div()
-                        .size(px(14.))
-                        .rounded(px(7.))
-                        .bg(p.color("primary_foreground"))
-                        .shadow_sm(),
-                )
-                .on_click(click(Change::Toggle(!on)))
-                .into_any_element(),
+            Switch(on) => {
+                let change = change.clone();
+                switch(key, text.clone(), on, false, p, move |on, w, cx| {
+                    change(key, Change::Toggle(on), w, cx)
+                })
+                .into_any_element()
+            }
             Select(value, width) => {
                 let options = choices(key);
                 let change = change.clone();

@@ -1,0 +1,280 @@
+name: Publish reviewed beta updates
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Reviewed beta release tag
+        required: true
+        type: string
+      sha:
+        description: Reviewed full source commit SHA
+        required: true
+        type: string
+      line:
+        description: Product line
+        required: true
+        type: choice
+        options: [r1, r2]
+      version:
+        description: Exact Cargo release version
+        required: true
+        type: string
+      bootstrap_tag:
+        description: Reviewed release holding bootstrap-baselines.zip (required for first feed)
+        required: false
+        type: string
+      bootstrap_sha256:
+        description: Reviewed SHA-256 of bootstrap-baselines.zip
+        required: false
+        type: string
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: securevault-beta-feed
+  cancel-in-progress: false
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    environment: beta-updates
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      SOURCE_SHA: ${{ inputs.sha }}
+      LINE: ${{ inputs.line }}
+      VERSION: ${{ inputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Download reviewed package and inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = vocweb/securevault
+          gh api "repos/$GITHUB_REPOSITORY/environments/beta-updates" |
+            jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and (.reviewers | type == "array" and length > 0))'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg sha "$SOURCE_SHA" '.prerelease and .target_commitish == $sha'
+          mkdir downloaded
+          gh release download "$TAG" --pattern "$TARGET.inventory.json" --dir downloaded
+          artifact=$(jq -r .artifact "downloaded/$TARGET.inventory.json")
+          [[ "$artifact" =~ ^SecureVault-[a-zA-Z0-9._-]+$ ]]
+          gh release download "$TAG" --pattern "$artifact" --dir downloaded
+      - name: Verify native unpacked inventory and probe
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib, stat, subprocess, zipfile
+          target=os.environ["TARGET"]
+          root=pathlib.Path("downloaded")
+          inv=json.loads((root/(target+".inventory.json")).read_text())
+          assert inv["schema"]==1 and inv["target"]==target
+          assert inv["tag"]==os.environ["TAG"] and inv["commit_sha"]==os.environ["SOURCE_SHA"]
+          artifact=root/inv["artifact"]
+          assert artifact.parent==root and artifact.is_file() and not artifact.is_symlink()
+          def digest(path):
+              h=hashlib.sha256()
+              with path.open("rb") as f:
+                  while data:=f.read(1024*1024): h.update(data)
+              return h.hexdigest()
+          assert artifact.stat().st_size==inv["size"] and digest(artifact)==inv["sha256"]
+          mounted=False
+          try:
+              if "apple" in target:
+                  mount=root/"mount"
+                  mount.mkdir()
+                  subprocess.run(["/usr/bin/hdiutil","attach","-readonly","-nobrowse","-mountpoint",str(mount.resolve()),str(artifact.resolve())],check=True)
+                  mounted=True
+                  tree=mount
+                  paths=[p for p in (mount/"SecureVault.app").rglob("*") if p.is_file()]
+                  executable=mount/"SecureVault.app/Contents/MacOS/SecureVault"
+                  subprocess.run(["/usr/bin/codesign","--verify","--strict",str(mount/"SecureVault.app")],check=True)
+                  assert subprocess.check_output(["/usr/libexec/PlistBuddy","-c","Print :CFBundleIdentifier",str(mount/"SecureVault.app/Contents/Info.plist")],text=True).strip()=="com.vocweb.securevault"
+              elif "windows" in target:
+                  tree=root/"unpacked"
+                  tree.mkdir()
+                  seen=set()
+                  with zipfile.ZipFile(artifact) as archive:
+                      for entry in archive.infolist():
+                          path=pathlib.PurePosixPath(entry.filename)
+                          assert not path.is_absolute() and ".." not in path.parts
+                          assert "\\" not in entry.filename and ":" not in entry.filename
+                          assert entry.filename.casefold() not in seen
+                          seen.add(entry.filename.casefold())
+                          assert not stat.S_ISLNK(entry.external_attr>>16)
+                      assert sum(e.file_size for e in archive.infolist())==inv["unpacked_size"]
+                      archive.extractall(tree)
+                  paths=[p for p in tree.rglob("*") if p.is_file()]
+                  executable=tree/"SecureVault/SecureVault.exe"
+              else:
+                  tree=root
+                  paths=[artifact]
+                  executable=artifact
+                  artifact.chmod(0o700)
+              observed={}
+              for path in paths:
+                  assert not path.is_symlink()
+                  relative=path.relative_to(tree).as_posix()
+                  observed[relative]={"path":relative,"size":path.stat().st_size,"sha256":digest(path),"executable":bool(path.stat().st_mode&0o111) if os.name!="nt" else path.suffix.lower()==".exe"}
+              expected={f["path"]:f for f in inv["files"]}
+              assert len(expected)==len(inv["files"]) and observed==expected
+              assert sum(f["size"] for f in inv["files"])==inv["unpacked_size"]
+              if "linux" not in target:
+                  assert any(p.name=="LICENSE" for p in paths)
+                  assert any(p.name.startswith("THIRD_PARTY_NOTICES") for p in paths)
+              probe=json.loads(subprocess.check_output([str(executable.resolve()),"--update-probe"],text=True,timeout=30))
+              assert probe==inv["probe"]
+              assert probe["target"]==target and probe["version"]==os.environ["VERSION"] and probe["product_line"]==os.environ["LINE"]
+          finally:
+              if mounted:
+                  path=str((root/"mount").resolve())
+                  detached=subprocess.run(["/usr/bin/hdiutil","detach",path])
+                  if detached.returncode == 16:
+                      subprocess.run(["/usr/bin/hdiutil","detach","-force",path],check=True)
+                  else:
+                      detached.check_returncode()
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: beta-updates
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      SOURCE_SHA: ${{ inputs.sha }}
+      LINE: ${{ inputs.line }}
+      VERSION: ${{ inputs.version }}
+      REPOSITORY: ${{ github.repository }}
+      BOOTSTRAP_TAG: ${{ inputs.bootstrap_tag }}
+      BOOTSTRAP_SHA256: ${{ inputs.bootstrap_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate reviewed source and release gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$REPOSITORY" = vocweb/securevault
+          gh api "repos/$REPOSITORY/environments/beta-updates" |
+            jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and (.reviewers | type == "array" and length > 0))'
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse "$TAG^{commit}")" = "$SOURCE_SHA"
+          gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
+          jq -e --arg sha "$SOURCE_SHA" '.prerelease == true and .target_commitish == $sha' "$RUNNER_TEMP/release.json"
+          gh api "repos/$REPOSITORY/tarball/$SOURCE_SHA" > "$RUNNER_TEMP/source.tar.gz"
+          test -s "$RUNNER_TEMP/source.tar.gz"
+          test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' src/securevault/Cargo.toml | head -1)" = "$VERSION"
+          mkdir "$RUNNER_TEMP/artifacts"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/artifacts"
+          for target in aarch64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu; do
+            test -f "$RUNNER_TEMP/artifacts/$target.inventory.json"
+          done
+      - name: Prepare the existing Linux build environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libx11-xcb-dev libvulkan-dev libasound2-dev libssl-dev desktop-file-utils
+      - name: Build maintainer CLI
+        working-directory: src/securevault
+        run: |
+          rustup show active-toolchain
+          cargo build --locked --bin securevault-release
+      - name: Verify previous feed and assemble manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLI="$GITHUB_WORKSPACE/src/securevault/target/debug/securevault-release"
+          PUBLIC="$GITHUB_WORKSPACE/src/securevault/assets/updates/beta.pub"
+          test "$(wc -c < "$PUBLIC")" -eq 32
+          args=()
+          if test -n "$BOOTSTRAP_TAG"; then
+            [[ "$BOOTSTRAP_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+            [[ "$BOOTSTRAP_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            mkdir -m 700 "$RUNNER_TEMP/bootstrap-download" "$RUNNER_TEMP/bootstrap"
+            gh release download "$BOOTSTRAP_TAG" --repo "$REPOSITORY" --pattern bootstrap-baselines.zip --dir "$RUNNER_TEMP/bootstrap-download"
+            archive="$RUNNER_TEMP/bootstrap-download/bootstrap-baselines.zip"
+            printf '%s  %s\n' "$BOOTSTRAP_SHA256" "$archive" | sha256sum -c -
+            python3 - <<'PY'
+          import json, os, pathlib, stat, zipfile
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          with zipfile.ZipFile(root/"bootstrap-download/bootstrap-baselines.zip") as bundle:
+              names = set()
+              for entry in bundle.infolist():
+                  name = entry.filename
+                  assert name.isascii() and name not in ("", ".", "..")
+                  assert not any(c in name for c in "/\\:")
+                  assert not entry.is_dir() and not stat.S_ISLNK(entry.external_attr >> 16)
+                  assert name.casefold() not in names
+                  names.add(name.casefold())
+              assert sum(e.file_size for e in bundle.infolist()) <= 512*1024*1024
+              entries = json.loads(bundle.read("bootstrap.json"))
+              assert isinstance(entries, list) and entries
+              assert {e["target"] for e in entries} == {"aarch64-apple-darwin","x86_64-pc-windows-msvc","x86_64-unknown-linux-gnu"}
+              assert {e["artifact"] for e in entries} | {"bootstrap.json"} == {e.filename for e in bundle.infolist()}
+              bundle.extractall(root/"bootstrap")
+          PY
+            args+=(--bootstrap-artifacts "$RUNNER_TEMP/bootstrap")
+          else
+            test -z "$BOOTSTRAP_SHA256"
+          fi
+          if gh api "repos/$REPOSITORY/git/ref/heads/update-feed" > "$RUNNER_TEMP/ref.json" 2> "$RUNNER_TEMP/ref-error"; then
+            base=$(jq -r .object.sha "$RUNNER_TEMP/ref.json")
+            printf '%s' "$base" > "$RUNNER_TEMP/base"
+            gh api "repos/$REPOSITORY/contents/beta.json?ref=$base" --jq .content | base64 --decode > "$RUNNER_TEMP/previous.json"
+            "$CLI" verify --public "$PUBLIC" --feed "$RUNNER_TEMP/previous.json" --renew-expired
+            sequence=$(jq -r .payload "$RUNNER_TEMP/previous.json" | base64 --decode | jq '.sequence + 1')
+            args+=(--previous-feed "$RUNNER_TEMP/previous.json")
+          else
+            grep -q 'HTTP 404' "$RUNNER_TEMP/ref-error"
+            sequence=1
+            test -n "$BOOTSTRAP_TAG"
+          fi
+          "$CLI" manifest --artifacts "$RUNNER_TEMP/artifacts" --line "$LINE" --version "$VERSION" --tag "$TAG" --sha "$SOURCE_SHA" --sequence "$sequence" --public "$PUBLIC" "${args[@]}" --out "$RUNNER_TEMP/payload.json"
+      - name: Sign and verify before publication
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.SECUREVAULT_UPDATE_SIGNING_KEY_PKCS8_B64 }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY"
+          umask 077
+          key="$RUNNER_TEMP/signing.pk8"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$key"
+          unset SIGNING_KEY
+          CLI="$GITHUB_WORKSPACE/src/securevault/target/debug/securevault-release"
+          "$CLI" sign --key "$key" --payload "$RUNNER_TEMP/payload.json" --out "$RUNNER_TEMP/beta.json"
+          "$CLI" verify --public src/securevault/assets/updates/beta.pub --feed "$RUNNER_TEMP/beta.json"
+      - name: Publish reviewed beta and compare-and-swap feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false --prerelease
+          blob=$(jq -n --rawfile content "$RUNNER_TEMP/beta.json" '{content:$content,encoding:"utf-8"}' | gh api "repos/$REPOSITORY/git/blobs" --input - --jq .sha)
+          jq -n --arg blob "$blob" '{tree:[{path:"beta.json",mode:"100644",type:"blob",sha:$blob}]}' > "$RUNNER_TEMP/tree-input.json"
+          tree=$(gh api "repos/$REPOSITORY/git/trees" --input "$RUNNER_TEMP/tree-input.json" --jq .sha)
+          parents='[]'
+          if test -f "$RUNNER_TEMP/base"; then
+            base=$(cat "$RUNNER_TEMP/base")
+            test "$(gh api "repos/$REPOSITORY/git/ref/heads/update-feed" --jq .object.sha)" = "$base"
+            parents=$(jq -nc --arg base "$base" '[$base]')
+          fi
+          commit=$(jq -n --arg tree "$tree" --argjson parents "$parents" '{message:"Publish reviewed beta metadata",tree:$tree,parents:$parents}' | gh api "repos/$REPOSITORY/git/commits" --input - --jq .sha)
+          if test -f "$RUNNER_TEMP/base"; then
+            jq -n --arg sha "$commit" '{sha:$sha,force:false}' | gh api --method PATCH "repos/$REPOSITORY/git/refs/heads/update-feed" --input -
+          else
+            jq -n --arg sha "$commit" '{ref:"refs/heads/update-feed",sha:$sha}' | gh api "repos/$REPOSITORY/git/refs" --input -
+          fi

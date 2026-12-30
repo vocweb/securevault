@@ -7,6 +7,7 @@ use std::{
 };
 
 pub mod keymap;
+pub mod updates;
 pub mod view;
 
 #[cfg(test)]

@@ -1,0 +1,6 @@
+Nguồn: gpui-macros 0.3.0, archive crates.io đã có trong Cargo cache.
+SHA-256 archive: 162fc413a9240af4af03d54e03eb4d0f27854334243891dbcb53bf4a50662dfe
+Giấy phép: Apache-2.0, giữ LICENSE-APACHE và thông báo upstream.
+Thay đổi được PO duyệt: chỉ bỏ API trim_prefix còn unstable trên Rust 1.100.1, dùng strip_prefix(' ').unwrap_or(&line) với cùng nghĩa bỏ tối đa một khoảng trắng đầu.
+Diff: ../../patches/gpui-macros-0.3.0-stable-prefix.patch
+Không sửa nguồn Cargo cache hoặc đổi phiên bản crate.

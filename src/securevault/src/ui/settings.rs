@@ -1,6 +1,7 @@
 use super::*;
 mod controls;
 mod keymap;
+mod updates;
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
@@ -57,6 +58,10 @@ fn open_at(page: Option<&'static str>, import: bool, cx: &mut App) {
     }
     cx.global_mut::<Preferences>().opening = true;
     let pending = open_window(window_options(980., 720., cx), cx, move |w, cx| {
+        w.on_window_should_close(cx, |w, cx| {
+            super::update::dismiss_confirmation(w, cx);
+            true
+        });
         cx.new(|cx| {
             let mut settings = Settings::new(w, cx);
             if let Some(page) = page {
@@ -370,7 +375,11 @@ const SECTIONS: [(&str, &str, &[&str]); 5] = [
         "Keyboard",
         &["open_keymap", "reset_default", "km_search", "km_test"],
     ),
-    ("set_about", "Info", &["ab_licenses"]),
+    (
+        "set_about",
+        "Info",
+        &["ab_licenses", "up_title", "up_auto", "up_check", "up_local"],
+    ),
 ];
 
 const LICENSES: &str = concat!(
@@ -383,6 +392,8 @@ const LICENSES: &str = concat!(
     include_str!("../../THIRD_PARTY_NOTICES_DEV.txt"),
     "\n\n",
     include_str!("../../THIRD_PARTY_NOTICES_UPSTREAM.txt"),
+    "\n\n",
+    include_str!("../../packaging/UPDATER_NOTICES.txt"),
 );
 
 impl Settings {
@@ -431,7 +442,8 @@ impl Settings {
                     s.licenses = Some(text);
                     cx.notify();
                 }),
-            );
+            )
+            .child(updates::panel(cx));
         };
         col()
             .size_full()
@@ -1324,7 +1336,10 @@ impl Render for Settings {
                         w.focus(&s.focus, cx);
                         cx.notify();
                     }
-                    "escape" => w.remove_window(),
+                    "escape" => {
+                        super::update::dismiss_confirmation(w, cx);
+                        w.remove_window();
+                    }
                     _ => {}
                 },
             ))
@@ -1374,6 +1389,7 @@ impl Render for Settings {
             )
             .when(modal, |d| d.child(self.dialog(w, cx)))
             .children(self.keys.dialog(cx))
+            .children(super::update::confirmation(w, cx))
     }
 }
 

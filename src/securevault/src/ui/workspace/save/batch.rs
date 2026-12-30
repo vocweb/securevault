@@ -8,6 +8,12 @@ pub(in crate::ui::workspace) enum Closing {
     Tab(usize, EntityId),
     Window,
     Quit,
+    Update,
+}
+impl Closing {
+    fn terminal(self) -> bool {
+        matches!(self, Self::Quit | Self::Update)
+    }
 }
 struct Item {
     owner: WeakEntity<Workspace>,
@@ -34,6 +40,45 @@ impl Item {
 }
 
 impl Workspace {
+    pub(crate) fn update_owners(cx: &App) -> Vec<EntityId> {
+        cx.global::<open::Windows>()
+            .0
+            .iter()
+            .filter_map(|(_, w)| w.upgrade().map(|w| w.entity_id()))
+            .collect()
+    }
+    pub(crate) fn begin_quit(cx: &mut App) {
+        let target = cx
+            .global::<open::Windows>()
+            .0
+            .iter()
+            .find_map(|(h, v)| v.upgrade().map(|v| (*h, v)));
+        if let Some((handle, owner)) = target {
+            let _ = handle.update(cx, |_, w, cx| {
+                w.activate_window();
+                owner.update(cx, |s, cx| s.close_request(Closing::Quit, w, cx))
+            });
+        } else {
+            cx.quit();
+        }
+    }
+    pub(crate) fn begin_update(cx: &mut App) -> bool {
+        let target = cx
+            .global::<open::Windows>()
+            .0
+            .iter()
+            .find_map(|(h, v)| v.upgrade().map(|v| (*h, v)));
+        let Some((handle, owner)) = target else {
+            crate::ui::update::finish(cx);
+            return true;
+        };
+        handle
+            .update(cx, |_, w, cx| {
+                w.activate_window();
+                owner.update(cx, |s, cx| s.close_request(Closing::Update, w, cx));
+            })
+            .is_ok()
+    }
     fn close_blocked(&self) -> bool {
         self.modal_open()
             || self.batch
@@ -47,12 +92,20 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if (closing == Closing::Quit || (closing == Closing::Window && cx.windows().len() == 1))
+            && crate::ui::update::automatic_quit(w, cx)
+        {
+            return;
+        }
         if self.close_blocked() {
+            if closing == Closing::Update {
+                crate::ui::update::cancelled(cx);
+            }
             return;
         }
         self.batch = true;
         let mut owners = vec![cx.weak_entity()];
-        if closing == Closing::Quit {
+        if closing.terminal() {
             owners.extend(
                 cx.global::<open::Windows>()
                     .0
@@ -78,8 +131,13 @@ impl Workspace {
                 }
                 held.push(owner.clone());
             }
-            if owners.len() == held.len() {
-                let _ = process(&held, closing, cx).await;
+            let success = if owners.len() == held.len() {
+                process(&held, closing, cx).await.is_some()
+            } else {
+                false
+            };
+            if !success && closing == Closing::Update {
+                let _ = cx.update(|_, cx| crate::ui::update::cancelled(cx));
             }
             for owner in held {
                 let _ = owner.update_in(cx, |s, w, cx| {
@@ -152,6 +210,8 @@ async fn process(
             })
             .ok()??;
     }
+    let mut seen = HashSet::new();
+    items.retain(|item| seen.insert(item.id));
     let single = items.len() == 1 && closing != Closing::SaveAll;
     let save_as = single && (!items[0].named || items[0].disk != Disk::Current);
     let discard = if items.is_empty() || closing == Closing::SaveAll {
@@ -185,7 +245,7 @@ async fn process(
                             .replace("{count}", &items.len().to_string()),
                         message: tr(
                             cx,
-                            if closing == Closing::Quit {
+                            if closing.terminal() {
                                 "p04_dlg_many_m_quit"
                             } else {
                                 "p04_dlg_many_m_window"
@@ -281,7 +341,7 @@ async fn process(
             })
             .ok()??;
     }
-    if closing == Closing::Quit
+    if closing.terminal()
         && cx
             .update(|_, cx| {
                 cx.global::<open::Windows>()
@@ -351,7 +411,7 @@ async fn process(
                     tr(cx, "ad_draft_disc_m").to_owned(),
                 )));
             }
-            if matches!(closing, Closing::Window | Closing::Quit) {
+            if matches!(closing, Closing::Window | Closing::Quit | Closing::Update) {
                 primary.read(cx).save_session(cx);
             }
             match closing {
@@ -361,6 +421,7 @@ async fn process(
                 }
                 Closing::Window => w.remove_window(),
                 Closing::Quit => cx.quit(),
+                Closing::Update => crate::ui::update::finish(cx),
                 Closing::SaveAll => unreachable!(),
             }
             Some(Ok(()))
