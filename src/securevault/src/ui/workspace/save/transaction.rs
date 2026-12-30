@@ -252,22 +252,18 @@ async fn attempt(
             {
                 return Err(Error::Occupied);
             }
+            let root = s.settings_root(
+                target
+                    .as_ref()
+                    .map(Target::path)
+                    .or(s.docs[i].path.as_deref()),
+            );
             let doc = &mut s.docs[i];
             doc.sync(cx);
             let b = &mut doc.binding;
             if reload && b.file.revision() != revision {
                 return Err(Error::Cancelled);
             }
-            let root = target
-                .as_ref()
-                .map(Target::path)
-                .or(doc.path.as_deref())
-                .and_then(|path| {
-                    s.entries
-                        .iter()
-                        .find(|e| e.expanded.is_some() && path.starts_with(&e.path))
-                        .map(|e| e.path.clone())
-                });
             doc.alert.pending = false;
             doc.alert.busy = Some(op.action());
             cx.notify();
@@ -281,7 +277,7 @@ async fn attempt(
                     } else {
                         store.reload_revision(&file, revision)
                     };
-                    (Some(store), result)
+                    (Some(store), result.map(|()| Vec::new()))
                 }));
             }
             let request = match target {
@@ -300,6 +296,10 @@ async fn attempt(
         })
         .map_err(|_| Error::Cancelled)??;
     let (store, result) = task.await;
+    let (result, warnings) = match result {
+        Ok(warnings) => (Ok(()), warnings),
+        Err(error) => (Err(error), Vec::new()),
+    };
     weak.update_in(cx, |s, w, cx| {
         let i = s.index(id).ok_or(Error::Cancelled)?;
         let d = &mut s.docs[i];
@@ -339,6 +339,13 @@ async fn attempt(
                 s.focus_tab(w, cx);
             }
         }
+        if result.is_ok() && !reload {
+            s.refresh_saved_settings(i, w, cx);
+        } else {
+            s.refresh_document_settings(i, w, cx);
+        }
+        s.docs[i].settings_warnings.extend(warnings);
+        s.show_settings_warnings(w, cx);
         result
     })
     .map_err(|_| Error::Cancelled)?

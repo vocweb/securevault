@@ -22,10 +22,13 @@ pub(in crate::ui::workspace) enum Kind {
     Picker,
     Info,
     Recreate,
+    Trash,
+    Delete,
 }
 
 pub(in crate::ui::workspace) struct Question {
     prompt: Prompt,
+    default: usize,
     respond: Box<dyn FnOnce((usize, Option<usize>))>,
 }
 
@@ -55,6 +58,8 @@ impl Notice {
             Kind::Picker => (Tone::Info, "FileCode"),
             Kind::Info => (Tone::Info, "Info"),
             Kind::Recreate => (Tone::Info, "FilePlus"),
+            Kind::Trash => (Tone::Warning, "Delete"),
+            Kind::Delete => (Tone::Danger, "Delete"),
         };
         let body = match &q.body {
             Body::None => None,
@@ -96,13 +101,12 @@ impl Notice {
                             | "p04_btn_discard_all"
                             | "p04_overwrite"
                             | "p04_reload"
-                            | "p05_btn_trash"
                             | "p05_btn_delete"
                             | "p05_btn_replace"
                     ),
                 })
                 .collect(),
-            default: q.buttons.len() - 1,
+            default: self.question.default,
             cancel: q
                 .buttons
                 .iter()
@@ -157,9 +161,20 @@ impl Prompt {
         weak: &WeakEntity<Workspace>,
         cx: &mut AsyncWindowContext,
     ) -> Option<(usize, Option<usize>)> {
+        let default = self.buttons.len() - 1;
+        self.ask_with_default(default, weak, cx).await
+    }
+
+    pub async fn ask_with_default(
+        self,
+        default: usize,
+        weak: &WeakEntity<Workspace>,
+        cx: &mut AsyncWindowContext,
+    ) -> Option<(usize, Option<usize>)> {
         let (respond, answer) = completion();
         let question = Question {
             prompt: self,
+            default,
             respond: Box::new(respond),
         };
         weak.update_in(cx, |s, w, cx| {

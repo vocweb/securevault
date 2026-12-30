@@ -205,3 +205,136 @@ pub(super) fn reload(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, HashSet, Ordering, Progress, Query, Scope, Source, io, scan};
+    use std::fs;
+
+    #[test]
+    fn scan_combines_open_only_with_nested_ignores_and_globs() -> io::Result<()> {
+        let fixture = std::env::temp_dir().join(format!("sv-search-ignore-{}", std::process::id()));
+        fs::create_dir(&fixture)?;
+        let result = (|| {
+            let root = fixture.join("project");
+            let other = fixture.join("other");
+            for directory in [
+                root.join(".git/info"),
+                root.join("sub/deep"),
+                root.join("sub/pruned"),
+                other.clone(),
+            ] {
+                fs::create_dir_all(directory)?;
+            }
+            fs::write(fixture.join(".ignore"), "*.txt\n")?;
+            fs::write(
+                root.join(".gitignore"),
+                "*.blocked\nsub/pruned/\nsub/overridden.txt\n",
+            )?;
+            fs::write(root.join(".ignore"), "!sub/priority.txt\n")?;
+            fs::write(root.join(".git/info/exclude"), "sub/info.txt\n")?;
+            fs::write(
+                root.join("sub/.gitignore"),
+                "secret.txt\npriority.txt\n!overridden.txt\n",
+            )?;
+            fs::write(root.join("sub/.ignore"), "dot-ignore.txt\n!keep.blocked\n")?;
+            fs::write(root.join("sub/deep/.gitignore"), "deep-secret.txt\n")?;
+            fs::write(root.join("sub/pruned/.ignore"), "!revive.txt\n")?;
+
+            let visible = [
+                root.join("sub/visible.txt"),
+                root.join("sub/overridden.txt"),
+                root.join("sub/keep.blocked"),
+                root.join("sub/priority.txt"),
+                root.join("sub/.note.txt"),
+                other.join("visible.txt"),
+            ];
+            let ignored = [
+                root.join("sub/secret.txt"),
+                root.join("sub/dot-ignore.txt"),
+                root.join("sub/deep/deep-secret.txt"),
+                root.join("sub/pruned/revive.txt"),
+                root.join("sub/info.txt"),
+            ];
+            let excluded = [
+                root.join("sub/excluded.txt"),
+                root.join(".git/metadata.txt"),
+                fixture.join("outside.txt"),
+            ];
+            let closed = root.join("sub/closed.txt");
+            fs::write(&closed, "needle on disk")?;
+            let buffers = visible
+                .iter()
+                .chain(&ignored)
+                .chain(&excluded)
+                .enumerate()
+                .map(|(index, path)| {
+                    fs::write(path, "old disk contents")?;
+                    Ok(Source {
+                        id: 100 + index as u64,
+                        path: path.clone(),
+                        open: true,
+                        ignored: false,
+                        revision: 7,
+                        text: "needle from unsaved buffer".into(),
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+
+            for open_only in [false, true] {
+                for include_ignored in [false, true] {
+                    let scope = Scope {
+                        roots: vec![root.clone(), other.clone()],
+                        include: vec!["*.txt".into(), "*.blocked".into()],
+                        exclude: vec!["excluded.txt".into()],
+                        open_only,
+                        include_ignored,
+                    };
+                    let progress = Arc::new(Progress::default());
+                    let _ticket = progress.clone();
+                    let (model, sources) = scan(
+                        Query::literal("needle"),
+                        scope,
+                        buffers.clone(),
+                        Vec::new(),
+                        &progress,
+                    )
+                    .unwrap();
+                    let actual = model
+                        .files()
+                        .unwrap()
+                        .map(|file| {
+                            assert_eq!(file.ranges.len(), 1);
+                            if file.document.open {
+                                assert_eq!(
+                                    file.document.text.to_string(),
+                                    "needle from unsaved buffer"
+                                );
+                            }
+                            file.document.path.clone()
+                        })
+                        .collect::<HashSet<_>>();
+                    let mut expected = visible.iter().cloned().collect::<HashSet<_>>();
+                    if include_ignored {
+                        expected.extend(ignored.iter().cloned());
+                    }
+                    if !open_only {
+                        expected.insert(closed.clone());
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "open_only={open_only}, include_ignored={include_ignored}"
+                    );
+                    assert_eq!(sources.skipped, 0);
+                    assert_eq!(
+                        progress.done.load(Ordering::Relaxed),
+                        progress.total.load(Ordering::Relaxed)
+                    );
+                }
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(fixture)?;
+        result
+    }
+}

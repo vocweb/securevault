@@ -2,8 +2,10 @@ pub mod appearance;
 pub mod commands;
 pub mod editor;
 pub mod local;
+pub mod paths;
 pub mod search;
 pub mod settings;
+pub mod update;
 pub mod workspace;
 
 use gpui_kit::component::RopeExt;

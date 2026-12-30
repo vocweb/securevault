@@ -229,8 +229,10 @@ impl AppDialog {
             .track_focus(&self.container)
             .flex()
             .flex_col()
-            .w(px(460.).min(size.width - px(40.)))
-            .max_h(size.height - px(80.))
+            // HTMLのcontent-box寸法に含まれない1px枠を、GPUIのborder-boxへ換算する。
+            // Quy đổi viền 1 px nằm ngoài content-box HTML sang kích thước border-box GPUI.
+            .w(px(462.).min(size.width - px(38.)))
+            .max_h(size.height - px(78.))
             .overflow_hidden()
             .rounded(px(12.))
             .border_1()

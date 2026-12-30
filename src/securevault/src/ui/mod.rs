@@ -1,15 +1,19 @@
 mod help;
 mod icons;
 mod settings;
+pub(crate) mod update;
 mod workspace;
 
 use gpui_kit::{base::input, prelude::FluentBuilder, *};
-use securevault::appearance::{Appearance, Choice, Palette};
+use securevault::appearance::{Appearance, Choice, Palette, system_medium};
+use securevault::paths::config_file;
 use std::{collections::HashMap, path::PathBuf, sync::LazyLock};
 pub use workspace::Workspace;
 
 struct Preferences {
     editor: securevault::settings::EditorSettings,
+    settings_store: std::sync::Arc<std::sync::Mutex<securevault::settings::SettingsStore>>,
+    settings_revision: u64,
     autosave: bool,
     appearance: Appearance,
     file: Option<PathBuf>,
@@ -20,46 +24,32 @@ struct Preferences {
 }
 impl Global for Preferences {}
 
-fn system_medium(cx: &App) -> FontWeight {
-    if cfg!(target_os = "macos") {
-        let face = |weight| {
-            cx.text_system().resolve_font(&Font {
-                weight,
-                ..Font::default()
-            })
-        };
-        // macOS で 500 が Regular に戻る場合だけ、直上の Medium を選び、Semibold は避ける。
-        // Khi macOS trả Regular cho 500, chọn mặt chữ Medium kế tiếp, không dùng Semibold.
-        if face(FontWeight::MEDIUM) == face(FontWeight::NORMAL) {
-            let next = FontWeight(FontWeight::MEDIUM.0 + 1.);
-            if face(next) != face(FontWeight::SEMIBOLD) {
-                return next;
-            }
-        }
-    }
-    FontWeight::MEDIUM
-}
-
-pub(crate) fn config_file() -> Option<PathBuf> {
-    let root = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::home_dir().map(|p| p.join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::home_dir().map(|p| p.join(".config")))
-    };
-    root.map(|p| p.join("SecureVault/appearance.json"))
-}
-
 fn dark(mode: WindowAppearance) -> bool {
     matches!(mode, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
+fn reload_editor_preferences(
+    cx: &mut App,
+) -> Result<Vec<securevault::settings::Warning>, securevault::local::Error> {
+    let user = config_file().map(|p| p.with_file_name("settings.json"));
+    let resolution = prefs(cx).settings_store.lock().unwrap().resolve(
+        user.as_deref(),
+        None,
+        std::path::Path::new(""),
+        "",
+        None,
+    )?;
+    let prefs = cx.global_mut::<Preferences>();
+    prefs.editor = resolution.editor;
+    prefs.settings_revision += 1;
+    Ok(resolution.warnings)
+}
+
 pub fn init_preferences(cx: &mut App) {
-    let mut file = config_file();
+    init_preferences_mode(cx, true);
+}
+fn init_preferences_mode(cx: &mut App, normal: bool) {
+    let mut file = normal.then(config_file).flatten();
     let appearance = match file.as_deref().map(Appearance::load).transpose() {
         Ok(state) => state.unwrap_or_default(),
         Err(error) => {
@@ -70,20 +60,32 @@ pub fn init_preferences(cx: &mut App) {
     };
     let dark = dark(cx.window_appearance());
     appearance.palette(dark).apply(cx);
+    let settings_store = std::sync::Arc::new(std::sync::Mutex::new(
+        securevault::settings::SettingsStore::default(),
+    ));
+    let editor = settings_store
+        .lock()
+        .unwrap()
+        .resolve(
+            normal
+                .then(config_file)
+                .flatten()
+                .map(|p| p.with_file_name("settings.json"))
+                .as_deref(),
+            None,
+            std::path::Path::new(""),
+            "",
+            None,
+        )
+        .expect("no project configuration")
+        .editor;
     cx.set_global(Preferences {
-        editor: securevault::settings::SettingsStore::default()
-            .resolve(
-                config_file()
-                    .map(|p| p.with_file_name("settings.json"))
-                    .as_deref(),
-                None,
-                std::path::Path::new(""),
-                "",
-                None,
-            )
-            .expect("no project configuration")
-            .editor,
-        autosave: config_file()
+        editor,
+        settings_store,
+        settings_revision: 0,
+        autosave: normal
+            .then(config_file)
+            .flatten()
             .and_then(|f| {
                 securevault::local::Workspace::with_preferences(&f.with_file_name("autosave.json"))
                     .ok()
@@ -96,6 +98,10 @@ pub fn init_preferences(cx: &mut App) {
         settings: None,
         opening: false,
     });
+    if !normal {
+        return;
+    }
+    update::init(cx);
     cx.on_action(|_: &OpenSettings, cx| settings::open(cx));
     cx.on_action(|_: &OpenKeymap, cx| settings::open_keymap(cx));
     cx.on_action(|_: &About, cx| settings::open_about(cx));

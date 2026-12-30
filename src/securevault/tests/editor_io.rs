@@ -643,6 +643,12 @@ fn deadlines_follow_edits_not_focus_and_survive_cancel() {
     ws.tick(60, &dir.0).unwrap();
     assert_eq!(fs::read(a.path().unwrap()).unwrap(), b"old");
     ws.set_autosave(&prefs, true).unwrap();
+    for (pane, expected) in [(&a, "first"), (&b, "first"), (&c, "10")] {
+        assert_eq!(&*pane.text(), expected);
+        assert!(pane.dirty());
+    }
+    assert_eq!(fs::read(a.path().unwrap()).unwrap(), b"old");
+    assert_eq!(fs::read(b.path().unwrap()).unwrap(), b"old");
     assert!(Workspace::with_preferences(&prefs).unwrap().autosave());
     a.edit_at("last", 60);
     b.edit_at("last", 60);
@@ -831,9 +837,18 @@ fn newline_encoding_and_undo_follow_last_commit() {
     assert!(doc.dirty());
     ws.save(&doc, Request::Save).unwrap();
     assert_eq!(fs::read(path).unwrap(), b"A\0B\0C\0\r\0\n\0");
+    let untitled = ws.new_text();
+    untitled.edit("first\nsecond\n");
+    let new_path = dir.0.join("new.txt");
+    ws.save(&untitled, Request::As(&new_path)).unwrap();
+    let expected: &[u8] = if cfg!(windows) {
+        b"first\r\nsecond\r\n"
+    } else {
+        b"first\nsecond\n"
+    };
+    assert_eq!(fs::read(new_path).unwrap(), expected);
 }
 
-#[cfg(unix)]
 #[test]
 fn replacement_separates_old_hard_link_from_new_disk_identity() {
     let dir = Sandbox::new();
@@ -884,6 +899,7 @@ fn independent_autosaves_and_failed_write_wait_for_new_edit() {
     let prefs = dir.0.join("pref");
     ws.set_autosave(&prefs, true).unwrap();
     let a = ws.open(&dir.file("a", "old")).unwrap();
+    let a_other_view = ws.open(&a.path().unwrap()).unwrap();
     let b = ws.open(&dir.file("b", "old")).unwrap();
     let legacy = ws
         .open_with(&dir.file("c", "old"), Some(Encoding::Latin1))
@@ -891,22 +907,28 @@ fn independent_autosaves_and_failed_write_wait_for_new_edit() {
     a.edit_at("first", 0);
     b.edit_at("second", 0);
     legacy.edit_at("日本", 0);
-    a.edit_at("third", 59);
+    a_other_view.edit_at("third", 59);
     let errors = ws.tick(60, &dir.0).unwrap_err();
     assert_eq!(
         errors.into_iter().map(|(_, e)| e).collect::<Vec<_>>(),
         [Error::Encode]
     );
     assert_eq!(fs::read(a.path().unwrap()).unwrap(), b"old");
+    assert_eq!(&*a.text(), "third");
+    assert!(a.dirty() && a_other_view.dirty());
     assert_eq!(fs::read(b.path().unwrap()).unwrap(), b"second");
     ws.tick(118, &dir.0).unwrap();
     assert!(a.dirty());
     ws.tick(119, &dir.0).unwrap();
     assert_eq!(fs::read(a.path().unwrap()).unwrap(), b"third");
+    assert!(!a.dirty() && !a_other_view.dirty());
     assert!(legacy.dirty());
     assert_eq!(draft_text(&legacy.draft_path(&dir.0)), "日本");
     ws.set_autosave(&prefs, false).unwrap();
     assert!(!Workspace::with_preferences(&prefs).unwrap().autosave());
+    assert_eq!(&*legacy.text(), "日本");
+    assert!(legacy.dirty());
+    assert_eq!(fs::read(legacy.path().unwrap()).unwrap(), b"old");
 }
 
 #[test]
@@ -1357,4 +1379,170 @@ fn reload_consent_does_not_discard_a_later_edit() {
     assert_eq!(&*pane.text(), "newer");
     assert_eq!(pane.disk(), Disk::Conflict);
     assert_eq!(fs::read(&path).unwrap(), b"remote");
+}
+
+#[cfg(windows)]
+mod windows_security {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const OWNER_GROUP_DACL: u32 = 1 | 2 | 4;
+    const PROTECTED_DACL: u32 = 4 | 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        #[link_name = "GetFileSecurityW"]
+        fn get_file_security(
+            path: *const u16,
+            information: u32,
+            descriptor: *mut c_void,
+            capacity: u32,
+            needed: *mut u32,
+        ) -> i32;
+        #[link_name = "SetFileSecurityW"]
+        fn set_file_security(path: *const u16, information: u32, descriptor: *const c_void) -> i32;
+        #[link_name = "ConvertStringSecurityDescriptorToSecurityDescriptorW"]
+        fn parse_security(
+            text: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        #[link_name = "ConvertSecurityDescriptorToStringSecurityDescriptorW"]
+        fn format_security(
+            descriptor: *const c_void,
+            revision: u32,
+            information: u32,
+            text: *mut *mut u16,
+            size: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "LocalFree"]
+        fn local_free(memory: *mut c_void) -> *mut c_void;
+    }
+
+    struct Local(*mut c_void);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            unsafe {
+                local_free(self.0);
+            }
+        }
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Security {
+        identities_and_aces: String,
+        inheritance_blocked: bool,
+    }
+
+    fn security(path: &Path) -> Security {
+        let path = wide(path);
+        let mut needed = 0;
+        unsafe {
+            get_file_security(
+                path.as_ptr(),
+                OWNER_GROUP_DACL,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        assert!(needed > 0, "{}", io::Error::last_os_error());
+        let mut descriptor = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        assert_ne!(
+            unsafe {
+                get_file_security(
+                    path.as_ptr(),
+                    OWNER_GROUP_DACL,
+                    descriptor.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        let mut text = std::ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                format_security(
+                    descriptor.as_ptr().cast(),
+                    1,
+                    OWNER_GROUP_DACL,
+                    &mut text,
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        let allocation = Local(text.cast());
+        let mut length = 0;
+        while unsafe { *text.add(length) } != 0 {
+            length += 1;
+        }
+        let mut value =
+            String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) }).unwrap();
+        drop(allocation);
+        let flags = value.find("D:").expect("a DACL was requested") + 2;
+        let aces = value[flags..]
+            .find('(')
+            .map_or(value.len(), |offset| flags + offset);
+        let inheritance_blocked = value[flags..aces].contains('P');
+        // ReplaceFile は AI を付け得るため、SID・ACE 順序・継承保護という権限を比較する。
+        // ReplaceFile có thể thêm AI; so SID, thứ tự ACE và cờ chặn kế thừa thay vì dấu ghi nhận này.
+        drop(value.drain(flags..aces));
+        Security {
+            identities_and_aces: value,
+            inheritance_blocked,
+        }
+    }
+
+    #[test]
+    fn save_keeps_ntfs_owner_and_protected_dacl() {
+        let dir = Sandbox::new();
+        let path = dir.file("permissions.txt", b"old");
+        // 親から継承した ACL と区別し、置換でファイル固有の権限が消える回帰を検出する。
+        // Tách khỏi ACL kế thừa để bắt lỗi làm mất quyền riêng của tệp khi thay thế.
+        let policy: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FR;;;WD)"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut descriptor = std::ptr::null_mut();
+        assert_ne!(
+            unsafe { parse_security(policy.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        let allocation = Local(descriptor);
+        assert_ne!(
+            unsafe { set_file_security(wide(&path).as_ptr(), PROTECTED_DACL, descriptor) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        drop(allocation);
+        let before = security(&path);
+        assert!(before.inheritance_blocked);
+        let mut workspace = Workspace::default();
+        let pane = workspace.open(&path).unwrap();
+        pane.edit("saved");
+        workspace.save(&pane, Request::Save).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"saved");
+        assert_eq!(security(&path), before);
+        assert!(!pane.dirty());
+    }
 }

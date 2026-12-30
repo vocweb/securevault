@@ -18,7 +18,9 @@ fn delayed_save(snapshot: &str, edit: impl FnOnce()) {
     #[cfg(windows)]
     fs::create_dir(&dir).unwrap();
     let path = dir.join("sample.txt");
-    fs::write(&path, "old").unwrap();
+    // 改行形式を固定し、OS の既定値ではなく保存中の revision を検証する。
+    // Cố định newline để kiểm revision đang lưu, không phụ thuộc mặc định của OS.
+    fs::write(&path, "old\n").unwrap();
     let mut workspace = Workspace::default();
     let pane = workspace.open(&path).unwrap();
     pane.edit(snapshot);
@@ -36,7 +38,7 @@ fn delayed_save(snapshot: &str, edit: impl FnOnce()) {
         });
         waiting.recv_timeout(Duration::from_secs(3)).unwrap();
         edit();
-        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read(&path).unwrap(), b"old\n");
         resume.send(()).unwrap();
         worker.join().unwrap().unwrap();
     });

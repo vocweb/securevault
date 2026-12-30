@@ -39,7 +39,6 @@ fn alternate_paths_share_edits_but_equal_names_and_untitled_do_not() -> io::Resu
             tabs.open(0, &alias, OpenMode::Regular, |_| unreachable!())?,
             a
         );
-        #[cfg(unix)]
         {
             let link = dir.join("hard.txt");
             fs::hard_link(&file, &link)?;

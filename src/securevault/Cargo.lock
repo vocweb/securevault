@@ -2028,8 +2028,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c7a05a747520b5773fdb405b8b22aec17148831864905274dae850125d58783"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2553,8 +2551,6 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "162fc413a9240af4af03d54e03eb4d0f27854334243891dbcb53bf4a50662dfe"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -5918,9 +5914,10 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "securevault"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "async-channel",
+ "base64 0.22.1",
  "block2 0.6.2",
  "ec4rs",
  "encoding_rs",
@@ -5928,12 +5925,18 @@ dependencies = [
  "globset",
  "gpui-kit",
  "ignore",
+ "libc",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
+ "reqwest",
+ "ring",
+ "semver",
+ "serde",
  "serde_json",
+ "tokio",
  "tree-sitter",
  "tree-sitter-php",
  "windows 0.62.2",

@@ -16,6 +16,27 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub fn system_medium(cx: &gpui_kit::App) -> gpui_kit::FontWeight {
+    use gpui_kit::{Font, FontWeight};
+    if cfg!(target_os = "macos") {
+        let face = |weight| {
+            cx.text_system().resolve_font(&Font {
+                weight,
+                ..Font::default()
+            })
+        };
+        // macOS で 500 が Regular に戻る場合だけ、直上の Medium を選び、Semibold は避ける。
+        // Khi macOS trả Regular cho 500, chọn mặt chữ Medium kế tiếp, không dùng Semibold.
+        if face(FontWeight::MEDIUM) == face(FontWeight::NORMAL) {
+            let next = FontWeight(FontWeight::MEDIUM.0 + 1.);
+            if face(next) != face(FontWeight::SEMIBOLD) {
+                return next;
+            }
+        }
+    }
+    FontWeight::MEDIUM
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Choice {
     #[default]

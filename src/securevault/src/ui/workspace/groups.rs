@@ -87,6 +87,12 @@ impl Workspace {
     }
 
     pub(super) fn focus_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            // セッション復元の後続タブが、開いている確認からフォーカスを奪わないようにする。
+            // Không để tab khôi phục sau giành focus khỏi hộp xác nhận đang mở.
+            self.deferred_focus = Some(self.docs[self.current().doc].editor.entity_id());
+            return;
+        }
         self.hide_project_search(self.focused);
         let tab = self.current();
         let doc = &self.docs[tab.doc];
@@ -111,6 +117,7 @@ impl Workspace {
         if !self.panes.contains_key(&target) {
             return;
         }
+        self.refresh_document_settings(index, w, cx);
         let preview = preview && prefs(cx).editor.preview_tabs && !self.docs[index].pinned;
         let source_pane = self.focused;
         self.focused = target;
@@ -165,6 +172,7 @@ impl Workspace {
             }
         }
         self.focus_tab(w, cx);
+        self.show_settings_warnings(w, cx);
     }
 
     fn remove_tab(&mut self, target: usize, i: usize, cx: &mut Context<Self>) {
@@ -208,15 +216,12 @@ impl Workspace {
             .panes
             .iter()
             .any(|(&id, p)| id != target && p.tabs.iter().any(|t| t.doc == index));
-        if last && self.docs[index].needs_save(cx) {
+        if last {
             self.close_request(
                 save::Closing::Tab(target, self.docs[index].editor.entity_id()),
                 w,
                 cx,
             );
-            return;
-        }
-        if last && self.docs[index].alert.busy.is_some() {
             return;
         }
         self.finish_tab(target, i, w, cx);
@@ -362,7 +367,7 @@ impl Document {
         w: &mut Window,
         cx: &mut Context<gpui_kit::component::input::EditorState>,
     ) {
-        let settings = &prefs(cx).editor;
+        let settings = &self.settings;
         let tab = gpui_kit::component::input::TabSize {
             tab_size: settings.tab_size,
             hard_tabs: settings.hard_tabs,

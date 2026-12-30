@@ -56,10 +56,10 @@ fn editor(
     state: &Entity<EditorState>,
     zoom: f32,
     selection_only: bool,
+    settings: &securevault::settings::EditorSettings,
     window: &Window,
     cx: &App,
 ) -> Div {
-    let settings = &prefs(cx).editor;
     let zoom = (settings.font_size.unwrap_or(13.) + zoom).max(6.) - 13.;
     let p = palette(cx);
     let border = p.color("border");
@@ -248,7 +248,14 @@ impl Workspace {
             let left = SplitEditor::surface(&doc.editor)
                 .min_h_0()
                 .overflow_hidden()
-                .child(editor(state, self.zoom, doc.selection_only, window, cx));
+                .child(editor(
+                    state,
+                    self.zoom,
+                    doc.selection_only,
+                    &doc.settings,
+                    window,
+                    cx,
+                ));
             return root
                 .id(("pane", id))
                 .track_focus(&pane.focus)

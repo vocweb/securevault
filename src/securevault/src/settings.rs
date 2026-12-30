@@ -7,6 +7,7 @@ use std::{
 };
 
 pub mod keymap;
+pub mod updates;
 pub mod view;
 
 #[cfg(test)]
@@ -36,27 +37,14 @@ pub struct EditorSettings {
 }
 
 impl EditorSettings {
-    pub(crate) fn for_save(
-        path: &Path,
-        root: Option<&Path>,
-        user: Option<&Path>,
-    ) -> Result<Self, Error> {
-        let markdown = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("markdown"));
-        let language = if markdown { "Markdown" } else { "Plain Text" };
-        Ok(SettingsStore::default()
-            .resolve(user, root, path, language, None)?
-            .editor)
-    }
-
     pub fn defaults(language: &str) -> Self {
+        let language = language_name(language);
         Self {
             tab_size: 4,
             hard_tabs: false,
-            wrap: matches!(language, "Markdown" | "Plain Text"),
-            trim: language != "Markdown",
+            wrap: language.eq_ignore_ascii_case("Markdown")
+                || language.eq_ignore_ascii_case("Plain Text"),
+            trim: !language.eq_ignore_ascii_case("Markdown"),
             final_newline: true,
             newline: None,
             autosave: false,
@@ -120,6 +108,18 @@ pub struct Resolution {
 #[derive(Default)]
 pub struct SettingsStore {
     last_good: HashMap<PathBuf, Value>,
+}
+
+fn language_name(language: &str) -> &str {
+    match language {
+        "plaintext" => "Plain Text",
+        "cpp" => "C++",
+        "csharp" => "C#",
+        "bash" => "Shell Script",
+        "proto" => "Proto",
+        "make" => "Make",
+        _ => language,
+    }
 }
 
 fn read_layer(path: &Path, project: bool) -> io::Result<Value> {
@@ -264,7 +264,16 @@ impl SettingsStore {
         }
         if let Some(data) = self.last_good.get(path) {
             merge(&mut result.editor, data, !project, &mut warn).expect("validated settings");
-            if let Some(layer) = data.get("languages").and_then(|v| v.get(language)) {
+            if let Some(layer) =
+                data.get("languages")
+                    .and_then(Value::as_object)
+                    .and_then(|languages| {
+                        languages
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(language_name(language)))
+                            .map(|(_, layer)| layer)
+                    })
+            {
                 merge(&mut result.editor, layer, false, &mut warn).expect("validated language");
             }
         }

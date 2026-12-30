@@ -287,7 +287,10 @@ impl Workspace {
                 && let Some((&p, j)) = self
                     .panes
                     .iter()
-                    .find_map(|(p, pane)| pane.tabs.iter().position(|t| t.doc == i).map(|j| (p, j)))
+                    .filter_map(|(p, pane)| {
+                        pane.tabs.iter().position(|t| t.doc == i).map(|j| (p, j))
+                    })
+                    .min_by_key(|(p, _)| **p != self.focused)
             {
                 self.focused = p;
                 self.panes.get_mut(&p).unwrap().select(j);
@@ -373,6 +376,9 @@ impl Workspace {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
+        if crate::ui::update::frozen(cx) {
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
         cx.spawn_in(w, async move |this, cx| {
@@ -382,7 +388,8 @@ impl Workspace {
                     .spawn(async move {
                         let resolved = path.canonicalize().and_then(|canonical| {
                             let meta = canonical.metadata()?;
-                            Ok((canonical, meta.is_dir(), FileId::from_metadata(&meta)))
+                            let id = FileId::from_path(&canonical)?;
+                            Ok((canonical, meta.is_dir(), id))
                         });
                         resolved.map_err(|_| path)
                     })
@@ -404,6 +411,9 @@ impl Workspace {
                 };
                 if dir {
                     let _ = this.update_in(cx, |s, w, cx| {
+                        if crate::ui::update::frozen(cx) {
+                            return;
+                        }
                         if Self::focus_existing(&path, None, w, cx) {
                             return;
                         }
@@ -433,6 +443,9 @@ impl Workspace {
                     continue;
                 }
                 let existing = this.update_in(cx, |s, w, cx| {
+                    if crate::ui::update::frozen(cx) {
+                        return None;
+                    }
                     if !s.panes.contains_key(&target) || (preview && generation != s.generation) {
                         return None;
                     }
@@ -462,8 +475,9 @@ impl Workspace {
                     .is_err_and(|e| matches!(failure(e), Some(OpenFailure::NeedsEncoding)))
                 {
                     if !this
-                        .update(cx, |s, _| {
-                            s.panes.contains_key(&target)
+                        .update(cx, |s, cx| {
+                            !crate::ui::update::frozen(cx)
+                                && s.panes.contains_key(&target)
                                 && (!preview || s.generation == generation)
                         })
                         .unwrap_or(false)
@@ -500,6 +514,9 @@ impl Workspace {
                             None => Reason::Read,
                         };
                         let _ = this.update_in(cx, |s, w, cx| {
+                            if crate::ui::update::frozen(cx) {
+                                return;
+                            }
                             s.pause_open(
                                 preview.then_some(generation),
                                 OpenIssue { path, reason },
@@ -512,6 +529,9 @@ impl Workspace {
                     }
                 };
                 let _ = this.update_in(cx, |s, w, cx| {
+                    if crate::ui::update::frozen(cx) {
+                        return;
+                    }
                     if !s.panes.contains_key(&target) || (preview && generation != s.generation) {
                         return;
                     }

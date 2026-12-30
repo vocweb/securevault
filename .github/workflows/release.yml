@@ -71,7 +71,7 @@ jobs:
           rustup show active-toolchain
           rustc -Vv
           cargo test --locked --release --lib --bin securevault --test editor_io --test document_views
-          cargo build --release --locked --bin securevault
+          cargo build --release --locked --bin securevault --bin securevault-update
       - name: Package and inspect the archive
         run: bash packaging/package.sh "${TAG#v}"
       - name: Attach only to the matching draft
@@ -79,7 +79,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$TAG" --json isDraft,targetCommitish | jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
-          gh release upload "$TAG" target/dist/SecureVault-* --clobber
+          gh release upload "$TAG" target/dist/SecureVault-* target/dist/*.inventory.json --clobber
 
   checksums:
     needs: [draft, package]
@@ -91,16 +91,36 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.draft.outputs.tag }}
     steps:
-      - name: Verify the three downloads and attach SHA256SUMS
+      - name: Verify declared packages and inventories and attach SHA256SUMS
         run: |
           set -euo pipefail
-          gh release view "$TAG" --json isDraft,targetCommitish,assets | jq -e --arg sha "$GITHUB_SHA" --arg v "${TAG#v}" '
-            .isDraft
-            and .targetCommitish == $sha
-            and ([.assets[].name | select(startswith("SecureVault-"))] | sort)
-              == (["linux-x64.AppImage", "macos-arm64.dmg", "windows-x64.zip"] | map("SecureVault-\($v)-\(.)") | sort)
-          '
-          gh release download "$TAG" --pattern 'SecureVault-*' --clobber
-          sha256sum SecureVault-"${TAG#v}"-{linux-x64.AppImage,macos-arm64.dmg,windows-x64.zip} > SHA256SUMS
+          gh release view "$TAG" --json isDraft,targetCommitish | jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
+          gh release download "$TAG" --pattern 'SecureVault-*' --pattern '*.inventory.json' --clobber
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          declared = {
+              "aarch64-apple-darwin": "macos-arm64.dmg",
+              "x86_64-pc-windows-msvc": "windows-x64.zip",
+              "x86_64-unknown-linux-gnu": "linux-x64.AppImage",
+          }
+          expected = set()
+          for target, suffix in declared.items():
+              name = f"SecureVault-{os.environ['TAG'][1:]}-{suffix}"
+              sidecar = f"{target}.inventory.json"
+              expected.update((name, sidecar))
+              value = json.loads(pathlib.Path(sidecar).read_text())
+              artifact = pathlib.Path(name)
+              with artifact.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              assert value["schema"] == 1 and value["target"] == target
+              assert value["tag"] == os.environ["TAG"] and value["commit_sha"] == os.environ["GITHUB_SHA"]
+              assert value["artifact"] == name and value["size"] == artifact.stat().st_size and value["sha256"] == digest
+          actual = {p.name for p in pathlib.Path(".").glob("SecureVault-*")} | {p.name for p in pathlib.Path(".").glob("*.inventory.json")}
+          assert actual == expected
+          with open("SHA256SUMS", "w") as output:
+              for name in sorted(expected):
+                  with open(name, "rb") as stream:
+                      output.write(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {name}\n")
+          PY
           sha256sum -c SHA256SUMS
           gh release upload "$TAG" SHA256SUMS --clobber

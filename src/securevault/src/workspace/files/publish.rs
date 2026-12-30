@@ -154,7 +154,7 @@ pub(super) fn copy_file(
     open: OpenFiles<'_>,
 ) -> io::Result<()> {
     let mut input = File::open(source)?;
-    if Stamp::of(&input.metadata()?)? != before {
+    if Stamp::of(&input.metadata()?, FileId::from_file(&input)?)? != before {
         return Err(ErrorKind::WouldBlock.into());
     }
     let mut staged = StagedFile::create(target)?;
@@ -174,7 +174,7 @@ pub(super) fn copy_file(
             output.set_permissions(permissions)?;
         }
         output.sync_all()?;
-        let replacement = Stamp::of(&output.metadata()?)?;
+        let replacement = Stamp::of(&output.metadata()?, FileId::from_file(output)?)?;
         before.verify(source)?;
         check_idle(open, target)?;
         replacement.verify(&staged.path)?;

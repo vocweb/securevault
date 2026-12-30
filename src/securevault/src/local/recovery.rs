@@ -141,8 +141,7 @@ impl Draft {
             return Err(Error::Occupied);
         }
         let file = Target::read(path)?;
-        if file.real != root.join(path.file_name().unwrap())
-            || file.id != FileId::from_metadata(&meta)
+        if file.real != root.join(path.file_name().unwrap()) || file.id != FileId::from_path(path)?
         {
             return Err(Error::Occupied);
         }
@@ -299,14 +298,19 @@ impl Workspace {
                     target.real.clone_from(real);
                 }
             }
-            let mut doc = Document::load(target, Some(snapshot.encoding))?;
+            let mut doc = Document::load(target, Some(snapshot.encoding), self.settings.clone())?;
             if encoding_name(doc.encoding) != encoding_name(snapshot.encoding) {
                 return Err(Error::Decode);
             }
             doc.disk = disk;
             doc
         } else {
-            Document::new(None, Arc::from(""), snapshot.encoding)
+            Document::new(
+                None,
+                Arc::from(""),
+                snapshot.encoding,
+                self.settings.clone(),
+            )
         };
         draft.verify()?;
         // 復元を入力扱いにすると、確認する前に自動保存が原本を書き換えてしまう。
