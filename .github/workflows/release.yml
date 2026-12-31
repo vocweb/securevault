@@ -1,0 +1,272 @@
+name: SecureVault beta
+on:
+  push:
+    branches: [master, 'release/v*-beta.*']
+    tags: ['v*-beta.*']
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Build CI artifacts only, without creating or modifying a release
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: securevault-beta
+  cancel-in-progress: false
+  queue: max
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  identity:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+      version: ${{ steps.identity.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 src/securevault/packaging/beta_release.py identity --manifest src/securevault/Cargo.toml --sha "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("src/securevault/Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$GITHUB_REF" != refs/heads/master ]]; then
+            test "${GITHUB_REF_NAME#release/}" = "v$version"
+          fi
+  package:
+    name: beta-package-${{ matrix.target }}
+    needs: [ci, identity]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: src/securevault
+    env:
+      VERSION: ${{ needs.identity.outputs.version }}
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libx11-xcb-dev libvulkan-dev libasound2-dev libssl-dev desktop-file-utils
+      - if: runner.os == 'macOS'
+        run: xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Build and package the checked source
+        run: |
+          cargo build --release --locked --bin securevault --bin securevault-update
+          bash packaging/package.sh "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: beta-${{ matrix.target }}-${{ github.run_attempt }}
+          path: src/securevault/target/dist/*
+          if-no-files-found: error
+          retention-days: 30
+  source:
+    name: beta-source
+    needs: [ci, identity]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Bundle only committed public source and material evidence
+        env:
+          VERSION: ${{ needs.identity.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          materials=()
+          if test -d src/securevault/packaging/distribution-materials; then
+            materials=(--materials src/securevault/packaging/distribution-materials)
+          fi
+          python3 src/securevault/packaging/source_bundle.py --repo . --sha "$GITHUB_SHA" --version "$VERSION" --out source-output "${materials[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: beta-source-${{ github.run_attempt }}
+          path: source-output/*
+          if-no-files-found: error
+          retention-days: 30
+  assemble:
+    needs: [identity, package, source]
+    runs-on: ubuntu-24.04
+    outputs:
+      bundle_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select exact per-target artifact IDs from this run
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" | jq '[.[].artifacts[]]' > "$RUNNER_TEMP/artifacts.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" | jq '[.[].jobs[]]' > "$RUNNER_TEMP/jobs.json"
+          ids=$(python3 src/securevault/packaging/beta_release.py select --artifacts "$RUNNER_TEMP/artifacts.json" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT")
+          echo "ids=$ids" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.select.outputs.ids }}
+          path: build-artifacts
+      - name: Bind packages, inventories and sources to one immutable receipt
+        env:
+          VERSION: ${{ needs.identity.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 src/securevault/packaging/beta_release.py assemble --input build-artifacts --out bundle --artifacts "$RUNNER_TEMP/artifacts.json" --jobs "$RUNNER_TEMP/jobs.json" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha "$GITHUB_SHA" --version "$VERSION"
+          echo 'Before approving beta-downloads: verify this run/SHA/tag/digest, clean-machine QA on all three OS, and the corresponding-source and distribution evidence. A rebuild changing any digest needs fresh QA and approval.' >> "$GITHUB_STEP_SUMMARY"
+          cat bundle/release-receipt.json >> "$GITHUB_STEP_SUMMARY"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: beta-bundle-${{ github.run_attempt }}
+          path: bundle/*
+          if-no-files-found: error
+          retention-days: 30
+  upload:
+    if: github.event_name != 'workflow_dispatch' || !inputs.preview
+    needs: [ci, identity, assemble]
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/beta-writer.yml
+    with:
+      operation: upload
+      tag: ${{ needs.identity.outputs.tag }}
+      source_sha: ${{ github.sha }}
+      bundle_id: ${{ needs.assemble.outputs.bundle_id }}
+  verify:
+    needs: [identity, assemble, upload]
+    if: needs.upload.outputs.already_public != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.bundle_id }}
+          merge-multiple: true
+          path: original
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.upload.outputs.draft_id }}
+          merge-multiple: true
+          path: downloaded
+      - name: Compare actual draft downloads against the immutable build receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          receipt=json.loads(pathlib.Path('original/release-receipt.json').read_text())
+          expected=receipt['assets']
+          actual={p.name for p in pathlib.Path('downloaded').iterdir()}
+          assert actual == set(expected) | {'release-receipt.json'}
+          for name, entry in expected.items():
+              file=pathlib.Path('downloaded')/name
+              assert file.is_file() and not file.is_symlink() and file.stat().st_size==entry['size']
+              with file.open('rb') as stream:
+                  assert hashlib.file_digest(stream, 'sha256').hexdigest()==entry['sha256']
+          assert pathlib.Path('downloaded/release-receipt.json').read_bytes()==pathlib.Path('original/release-receipt.json').read_bytes()
+          PY
+      - name: Verify native file set, notices and probe without write credentials
+        env:
+          VERSION: ${{ needs.identity.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: python3 src/securevault/packaging/verify_package.py --dir downloaded --target "$TARGET" --version "$VERSION" --sha "$GITHUB_SHA"
+  preflight:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [ci, identity, assemble, verify]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.bundle_id }}
+          path: bundle
+          merge-multiple: true
+      - name: Fail closed before scheduling the protected approval
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        env:
+          VERSION: ${{ needs.identity.outputs.version }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const {owner, repo} = context.repo;
+            const environment = (await github.request('GET /repos/{owner}/{repo}/environments/{environment_name}', {owner, repo, environment_name:'beta-downloads'})).data;
+            if (!environment.protection_rules?.some(rule => rule.type === 'required_reviewers' && rule.prevent_self_review === true && rule.reviewers?.length > 0) || environment.deployment_branch_policy?.custom_branch_policies !== true || environment.deployment_branch_policy?.protected_branches !== false) throw new Error('Configure required independent reviewers and custom master-only branch policy first');
+            const policies = await github.paginate('GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies', {owner, repo, environment_name:'beta-downloads', per_page:100});
+            if (policies.length !== 1 || policies[0].name !== 'master' || policies[0].type !== 'branch') throw new Error('Only the master branch may deploy');
+            const source = JSON.parse(fs.readFileSync(`bundle/SecureVault-${process.env.VERSION}-source-manifest.json`, 'utf8'));
+            if (source.commit_sha !== context.sha || source.distribution_complete !== true || !Array.isArray(source.missing_materials) || source.missing_materials.length || !Array.isArray(source.material_evidence) || source.material_evidence.length === 0) throw new Error('Corresponding source is incomplete; keep the draft and supply reviewed material evidence');
+  approval:
+    needs: [identity, assemble, preflight]
+    runs-on: ubuntu-24.04
+    environment: beta-downloads
+    outputs:
+      bundle_id: ${{ steps.bind.outputs.bundle_id }}
+      receipt_sha256: ${{ steps.bind.outputs.receipt_sha256 }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.bundle_id }}
+          merge-multiple: true
+          path: bundle
+      - name: Bind approval to the exact receipt, never to a later rebuild
+        id: bind
+        env:
+          BUNDLE_ID: ${{ needs.assemble.outputs.bundle_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "bundle_id=$BUNDLE_ID" >> "$GITHUB_OUTPUT"
+          echo "receipt_sha256=$(sha256sum bundle/release-receipt.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+  public:
+    needs: [ci, identity, approval]
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/beta-writer.yml
+    with:
+      operation: public
+      tag: ${{ needs.identity.outputs.tag }}
+      source_sha: ${{ github.sha }}
+      bundle_id: ${{ needs.approval.outputs.bundle_id }}
+      receipt_sha256: ${{ needs.approval.outputs.receipt_sha256 }}

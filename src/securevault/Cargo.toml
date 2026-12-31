@@ -1,0 +1,63 @@
+[package]
+name = "securevault"
+version = "0.1.0-beta.4"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "securevault"
+path = "src/main.rs"
+
+[dependencies]
+async-channel = "=2.5.0"
+base64 = "=0.22.1"
+ec4rs = "=1.2.0"
+encoding_rs = "=0.8.44"
+fancy-regex = "=0.21.0"
+globset = "=0.4.22"
+ignore = "=0.4.35"
+gpui-kit = { version = "=1.0.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "tree-sitter-languages",
+    "tree-sitter-markdown-inline",
+] }
+notify = "=9.0.0"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+ring = "=0.17.14"
+semver = "=1.0.28"
+serde = "=1.0.230"
+serde_json = "=1.0.157"
+tokio = { version = "=1.54.2", default-features = false, features = ["rt", "net", "time", "io-util", "sync"] }
+tree-sitter = "=0.27.2"
+tree-sitter-php = "=0.24.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "NSSavePanel", "NSView", "NSWindow", "block2",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSError", "NSFileManager", "NSString", "NSURL", "std"] }
+raw-window-handle = "=0.6.2"
+
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base-1.0.0" }
+gpui-macros = { path = "vendor/gpui-macros-0.3.0" }
