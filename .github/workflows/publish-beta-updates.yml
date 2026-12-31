@@ -28,7 +28,7 @@ on:
         required: false
         type: string
 permissions:
-  contents: write
+  contents: read
   actions: read
 concurrency:
   group: securevault-beta-feed
@@ -66,7 +66,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = vocweb/securevault
           gh api "repos/$GITHUB_REPOSITORY/environments/beta-updates" |
             jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and (.reviewers | type == "array" and length > 0))'
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg sha "$SOURCE_SHA" '.prerelease and .target_commitish == $sha'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg sha "$SOURCE_SHA" '.draft == false and .prerelease == true and .target_commitish == $sha'
           mkdir downloaded
           gh release download "$TAG" --pattern "$TARGET.inventory.json" --dir downloaded
           artifact=$(jq -r .artifact "downloaded/$TARGET.inventory.json")
@@ -174,7 +174,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git rev-parse "$TAG^{commit}")" = "$SOURCE_SHA"
           gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
-          jq -e --arg sha "$SOURCE_SHA" '.prerelease == true and .target_commitish == $sha' "$RUNNER_TEMP/release.json"
+          jq -e --arg sha "$SOURCE_SHA" '.draft == false and .prerelease == true and .target_commitish == $sha' "$RUNNER_TEMP/release.json"
           gh api "repos/$REPOSITORY/tarball/$SOURCE_SHA" > "$RUNNER_TEMP/source.tar.gz"
           test -s "$RUNNER_TEMP/source.tar.gz"
           test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' src/securevault/Cargo.toml | head -1)" = "$VERSION"
@@ -258,11 +258,73 @@ jobs:
           CLI="$GITHUB_WORKSPACE/src/securevault/target/debug/securevault-release"
           "$CLI" sign --key "$key" --payload "$RUNNER_TEMP/payload.json" --out "$RUNNER_TEMP/beta.json"
           "$CLI" verify --public src/securevault/assets/updates/beta.pub --feed "$RUNNER_TEMP/beta.json"
-      - name: Publish reviewed beta and compare-and-swap feed
+      - name: Retain signed metadata for the serialized writer
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/feed-publication"
+          cp "$RUNNER_TEMP/beta.json" "$RUNNER_TEMP/feed-publication/"
+          if test -f "$RUNNER_TEMP/base"; then cp "$RUNNER_TEMP/base" "$RUNNER_TEMP/feed-publication/"; fi
+      - id: prepared
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: beta-feed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/feed-publication/*
+          if-no-files-found: error
+    outputs:
+      prepared_id: ${{ steps.prepared.outputs.artifact-id }}
+  finalize:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: securevault-release-${{ inputs.tag }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      SOURCE_SHA: ${{ inputs.sha }}
+      REPOSITORY: ${{ github.repository }}
+      GH_REPO: ${{ github.repository }}
+      LINE: ${{ inputs.line }}
+    steps:
+      - name: Require an already-public download release
         shell: bash
         run: |
           set -euo pipefail
-          gh release edit "$TAG" --draft=false --prerelease
+          test "$REPOSITORY" = vocweb/securevault
+          gh api "repos/$REPOSITORY/releases/tags/$TAG" |
+            jq -e --arg sha "$SOURCE_SHA" --arg tag "$TAG" '.draft == false and .prerelease == true and .target_commitish == $sha and .tag_name == $tag'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.publish.outputs.prepared_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/feed-publication
+      - name: Compare-and-swap metadata for the public beta under the release lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/feed-publication/beta.json" "$RUNNER_TEMP/beta.json"
+          if test -f "$RUNNER_TEMP/feed-publication/base"; then cp "$RUNNER_TEMP/feed-publication/base" "$RUNNER_TEMP/base"; fi
+          gh api "repos/$REPOSITORY/releases/tags/$TAG" |
+            jq -e --arg sha "$SOURCE_SHA" '.draft == false and .prerelease == true and .target_commitish == $sha'
+          mkdir "$RUNNER_TEMP/final-assets"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/final-assets"
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          payload = json.loads(base64.b64decode(json.loads((root/"beta.json").read_text())["payload"]))
+          release = next(r for r in payload["releases"] if r["product_line"] == os.environ["LINE"])
+          for target in release["targets"].values():
+              name = target["url"].rsplit("/", 1)[-1]
+              assert "/" not in name and "\\" not in name and name not in ("", ".", "..")
+              path = root/"final-assets"/name
+              assert path.is_file() and not path.is_symlink() and path.stat().st_size == target["size"]
+              with path.open("rb") as stream:
+                  assert hashlib.file_digest(stream, "sha256").hexdigest() == target["sha256"]
+          PY
           blob=$(jq -n --rawfile content "$RUNNER_TEMP/beta.json" '{content:$content,encoding:"utf-8"}' | gh api "repos/$REPOSITORY/git/blobs" --input - --jq .sha)
           jq -n --arg blob "$blob" '{tree:[{path:"beta.json",mode:"100644",type:"blob",sha:$blob}]}' > "$RUNNER_TEMP/tree-input.json"
           tree=$(gh api "repos/$REPOSITORY/git/trees" --input "$RUNNER_TEMP/tree-input.json" --jq .sha)
