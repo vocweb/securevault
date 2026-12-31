@@ -3,7 +3,7 @@
 English · [Tiếng Việt](README.vi.md)
 
 [![Local R1 build passed, not CI](https://img.shields.io/badge/local_R1_build-passed-287745)](#development)
-[![Source version 0.1.0-beta.1](https://img.shields.io/badge/source-v0.1.0--beta.1-2563eb)](src/securevault/Cargo.toml)
+[![Source version 0.1.0-beta.4](https://img.shields.io/badge/source-v0.1.0--beta.4-2563eb)](src/securevault/Cargo.toml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-7057a8)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/vocweb/securevault?style=flat)](https://github.com/vocweb/securevault)
 [![Download from GitHub Releases](https://img.shields.io/badge/Download-GitHub_Releases-2563eb)](https://github.com/vocweb/securevault/releases)

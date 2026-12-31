@@ -53,3 +53,5 @@ header.bin
 *.enc
 writer.lock
 throttle.state
+__pycache__/
+*.py[cod]
