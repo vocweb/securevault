@@ -107,11 +107,12 @@ jobs:
                   seen=set()
                   with zipfile.ZipFile(artifact) as archive:
                       for entry in archive.infolist():
-                          path=pathlib.PurePosixPath(entry.filename)
-                          assert not path.is_absolute() and ".." not in path.parts
-                          assert "\\" not in entry.filename and ":" not in entry.filename
-                          assert entry.filename.casefold() not in seen
-                          seen.add(entry.filename.casefold())
+                          name=entry.orig_filename
+                          path=pathlib.PurePosixPath(name)
+                          assert name == entry.filename and not path.is_absolute() and ".." not in path.parts
+                          assert "\\" not in name and ":" not in name
+                          assert name.casefold() not in seen
+                          seen.add(name.casefold())
                           assert not stat.S_ISLNK(entry.external_attr>>16)
                       assert sum(e.file_size for e in archive.infolist())==inv["unpacked_size"]
                       archive.extractall(tree)
@@ -213,8 +214,8 @@ jobs:
           with zipfile.ZipFile(root/"bootstrap-download/bootstrap-baselines.zip") as bundle:
               names = set()
               for entry in bundle.infolist():
-                  name = entry.filename
-                  assert name.isascii() and name not in ("", ".", "..")
+                  name = entry.orig_filename
+                  assert name == entry.filename and name.isascii() and name not in ("", ".", "..")
                   assert not any(c in name for c in "/\\:")
                   assert not entry.is_dir() and not stat.S_ISLNK(entry.external_attr >> 16)
                   assert name.casefold() not in names

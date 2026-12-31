@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 PACKAGING = Path(__file__).resolve().parents[1] / 'packaging'
 sys.path.insert(0, str(PACKAGING))
@@ -124,13 +125,15 @@ class ArchiveGateTests(unittest.TestCase):
             root = Path(temp)
             package = root / 'SecureVault-0.1.0-beta.3-windows-x64.zip'
             target = 'x86_64-pc-windows-msvc'
-            for name in ('../outside', '/absolute', 'SecureVault/a:stream', 'SecureVault\\bad', 'SecureVault/../escape'):
+            for name in ('../outside', '/absolute', 'SecureVault/a:stream', 'SecureVault\\bad', 'SecureVault/../escape', 'SecureVault/nul\x00tail'):
                 with self.subTest(name=name):
                     with zipfile.ZipFile(package, 'w') as archive:
-                        archive.writestr(name, b'abc')
+                        entry = zipfile.ZipInfo('payload')
+                        entry.filename = name
+                        archive.writestr(entry, b'abc')
                     inv = dict(artifact=package.name, commit_sha='a' * 40, tag='v0.1.0-beta.3', target=target, size=package.stat().st_size, sha256=release.digest(package), unpacked_size=3)
                     (root / f'{target}.inventory.json').write_text(json.dumps(inv))
-                    with self.assertRaises(ValueError):
+                    with patch('zipfile.os.sep', '\\'), self.assertRaises(ValueError):
                         verify_package.verify(root, target, '0.1.0-beta.3', 'a' * 40)
                     inv['sha256'] = '0' * 64
                     (root / f'{target}.inventory.json').write_text(json.dumps(inv))

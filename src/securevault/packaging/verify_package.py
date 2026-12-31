@@ -41,9 +41,9 @@ def verify(directory, target, version, sha):
                 seen = set()
                 with zipfile.ZipFile(package) as archive:
                     for entry in archive.infolist():
-                        name = entry.filename
+                        name = entry.orig_filename
                         path = PurePosixPath(name)
-                        if path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name or not name.isascii() or name.casefold() in seen or stat.S_ISLNK(entry.external_attr >> 16):
+                        if name != entry.filename or path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name or not name.isascii() or name.casefold() in seen or stat.S_ISLNK(entry.external_attr >> 16):
                             raise ValueError("Unsafe ZIP entry")
                         seen.add(name.casefold())
                     if sum(entry.file_size for entry in archive.infolist()) != expected["unpacked_size"]:
